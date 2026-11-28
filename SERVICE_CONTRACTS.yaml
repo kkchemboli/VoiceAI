@@ -138,9 +138,14 @@ services:
         durable_status_field: outbound_calls.status
         allowed_statuses:
           - pending
-          - calling
-          - success
-          - failed
+          - calling          # claimed by a worker, dial request about to go out (dialed_at)
+          - answered         # callee picked up (answered_at); the agent writes the result
+          - success          # written by the agent when an answered call ends (ended_at)
+          - busy             # SIP 486/600
+          - no_answer        # SIP 408/480/487
+          - declined         # SIP 603
+          - invalid_number   # SIP 404/484/604
+          - failed           # any other failure; sip_status holds the code when there is one
         retry_policy:
           acknowledge_after_execution: true
           reject_on_worker_loss: true
@@ -149,11 +154,7 @@ services:
         schedule_owner: celery-beat
         idempotency_key: outbound_calls.id
         durable_status_field: outbound_calls.status
-        allowed_statuses:
-          - pending
-          - calling
-          - success
-          - failed
+        allowed_statuses: same as import_campaign_leads
         claim:
           # Atomic compare-and-swap: the update is guarded by
           # .eq("status", "pending"), so exactly one worker can move a row to
@@ -221,6 +222,10 @@ services:
           acknowledge_after_execution: true
           reject_on_worker_loss: true
           prefetch_multiplier: 1
+          # Retried only on NotDialedError, raised before the SIP dial request is
+          # sent; the row goes back to pending first. Once the dial request is
+          # sent, the call is never retried: the phone may already have rung.
+          retry_on: not_dialed_only
 
   celery-beat:
     protocol: redis-celery
@@ -287,6 +292,9 @@ identifiers:
   # (observed values: completed, Completed, booked) and never dial outcomes, so a
   # dialled call that never connected leaves no call_logs row at all -- the
   # stuck-calling row above is exactly that case.
+  # Since 2026-11-28 the dial outcome is on outbound_calls itself (status,
+  # sip_status, dialed_at, answered_at, ended_at), so a call that never
+  # connected is still recorded there.
   #
   # What this entry does NOT claim: whether call_id actually reaches Langfuse.
   # That path runs through LiveKit job metadata and was not traced here. The

@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 from services.supabase_client import get_supabase_client
 from services.bulk_dialer import run_bulk_dialer
-from services.vobiz_outbound import make_outbound_call
+from services.vobiz_outbound import DialFailedError, NotDialedError, make_outbound_call
 from core.config import settings
 from core.observability import (
     attach_otel_context,
@@ -63,10 +63,8 @@ app.conf.timezone = 'UTC'
 SUPABASE_URL = settings.supabase_url
 SUPABASE_KEY = settings.supabase_key
 
-# A dialled call that is still marked "calling" after this long means the worker
-# died mid-call. Comfortably longer than any real call, so a healthy call never
-# trips it. Age is measured from created_at, which over-states calling age, so
-# this threshold has to sit above the longest plausible call rather than at it.
+# A call still "calling" or "answered" this long after dialed_at means a worker or
+# the agent died before writing the result. Comfortably longer than any real call.
 STUCK_CALL_AGE_SECONDS = 900  # 15 minutes
 
 supabase = get_supabase_client()
@@ -122,28 +120,20 @@ def import_campaign_leads(self):
 
 
 def record_inflight_gauges() -> None:
-    """Gauge calls that are mid-dial, so a crashed worker is visible.
-
-    A row in "calling" whose worker died is invisible to every existing signal:
-    it is not pending, so it does not show up in the backlog gauge, and no task
-    is running, so no error is recorded. These two gauges are the only way to
-    see it.
+    """Gauge calls that are dialled but have no result yet, so a crashed worker or agent is visible.
 
     Deliberately NOT auto-recovered. Resetting a stuck row to "pending" would
     re-dial a number that may have already connected and been transferred, so a
     stuck call is a human decision, not a retry. See SERVICE_CONTRACTS.yaml.
 
-    Age is measured from created_at, not from the moment of the claim, because
-    nothing records claim time (there is no started_at column and no migration to
-    add one). created_at age is therefore an UPPER BOUND on calling age, which
-    errs toward alerting earlier, never toward a false alarm: a call cannot
-    legitimately still be dialling once its row is this old.
+    Age is measured from dialed_at, falling back to created_at for rows dialled
+    before that column existed.
     """
     try:
         response = (
             supabase.table("outbound_calls")
-            .select("id, created_at")
-            .eq("status", "calling")
+            .select("id, created_at, dialed_at")
+            .in_("status", ["calling", "answered"])
             .execute()
         )
     except Exception as error:
@@ -157,11 +147,11 @@ def record_inflight_gauges() -> None:
     now = datetime.datetime.now(datetime.timezone.utc)
     oldest = 0.0
     for row in rows:
-        created_at = row.get("created_at")
-        if not created_at:
+        started = row.get("dialed_at") or row.get("created_at")
+        if not started:
             continue
         try:
-            stamp = datetime.datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+            stamp = datetime.datetime.fromisoformat(str(started).replace("Z", "+00:00"))
         except ValueError:
             continue
         if stamp.tzinfo is None:
@@ -171,7 +161,7 @@ def record_inflight_gauges() -> None:
     metrics.record("voice_calls_inflight_oldest_seconds", oldest)
     if oldest > STUCK_CALL_AGE_SECONDS:
         logger.error(
-            "%d call(s) still marked calling; oldest is %.0fs old. These need manual "
+            "%d call(s) dialled with no result yet; oldest is %.0fs old. These need manual "
             "inspection -- do NOT reset them to pending, that re-dials the number.",
             len(rows),
             oldest,
@@ -238,15 +228,19 @@ def dispatch_pending_calls(self):
         detach_otel_context(token)
 
 
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 @app.task(
     bind=True,
-    autoretry_for=(Exception,),
+    autoretry_for=(NotDialedError,),
     retry_backoff=True,
     retry_backoff_max=300,
     max_retries=3,
 )
 def process_outbound_call(self, call_id: str):
-    """Claim and execute one durable outbound call exactly once per status transition."""
+    """Claim one outbound call and dial it. Retries only when the number was never dialled."""
     if not in_calling_window():
         logger.info("Outside calling window, deferring (call_id=%s)", call_id)
         return {"status": "deferred", "call_id": call_id}
@@ -254,7 +248,10 @@ def process_outbound_call(self, call_id: str):
     if not supabase:
         raise RuntimeError("Supabase client is not initialized")
 
-    response = supabase.table("outbound_calls").select("*").eq("id", call_id).limit(1).execute()
+    try:
+        response = supabase.table("outbound_calls").select("*").eq("id", call_id).limit(1).execute()
+    except Exception as error:
+        raise NotDialedError(str(error)) from error
     if not response.data:
         logger.warning("Outbound call record not found (call_id=%s)", call_id)
         return {"status": "missing", "call_id": call_id}
@@ -268,47 +265,75 @@ def process_outbound_call(self, call_id: str):
         )
         return {"status": "skipped", "call_id": call_id}
 
-    claimed = (
-        supabase.table("outbound_calls")
-        .update({"status": "calling"})
-        .eq("id", call_id)
-        .eq("status", "pending")
-        .execute()
-    )
+    try:
+        claimed = (
+            supabase.table("outbound_calls")
+            .update({"status": "calling", "dialed_at": utc_now()})
+            .eq("id", call_id)
+            .eq("status", "pending")
+            .execute()
+        )
+    except Exception as error:
+        raise NotDialedError(str(error)) from error
     if not claimed.data:
         logger.info("Outbound call was claimed by another worker (call_id=%s)", call_id)
         return {"status": "skipped", "call_id": call_id}
 
+    parent_ctx = extract_otel_context(self.request.headers)
+    token = attach_otel_context(parent_ctx)
     try:
-        parent_ctx = extract_otel_context(self.request.headers)
-        token = attach_otel_context(parent_ctx)
-        try:
-            with correlation_context(call_id=str(call_id), task_id=self.request.id):
-                with start_span(
-                    "celery.process_outbound_call",
-                    {"celery.task_id": self.request.id, "call.id": str(call_id)},
-                    context=parent_ctx,
-                ) as span:
+        with correlation_context(call_id=str(call_id), task_id=self.request.id):
+            with start_span(
+                "celery.process_outbound_call",
+                {"celery.task_id": self.request.id, "call.id": str(call_id)},
+                context=parent_ctx,
+            ) as span:
+                try:
                     asyncio.run(
                         make_outbound_call(
                             record["phone_number"],
                             record.get("name", "Student"),
                             record.get("course", "our training programs"),
-                            wait_for_completion=True,
                             call_id=str(call_id),
                         )
                     )
-                    if span is not None:
-                        span.set_attribute("celery.task.status", "success")
-                supabase.table("outbound_calls").update({"status": "success"}).eq("id", call_id).execute()
-                logger.info("Outbound call completed (call_id=%s, task_id=%s)", call_id, self.request.id)
-                return {"status": "success", "call_id": call_id}
-        finally:
-            detach_otel_context(token)
-    except Exception as error:
-        supabase.table("outbound_calls").update(
-            {"status": "failed", "error_message": str(error)}
-        ).eq("id", call_id).execute()
-        metrics.increment("voice_calls_error_total")
-        logger.exception("Outbound call failed (call_id=%s, task_id=%s)", call_id, self.request.id)
-        raise
+                except NotDialedError as error:
+                    out_of_retries = self.request.retries >= self.max_retries
+                    # Hand the row back so a retry (or the dispatcher) can claim it again.
+                    supabase.table("outbound_calls").update(
+                        {"status": "failed", "error_message": str(error)}
+                        if out_of_retries
+                        else {"status": "pending", "dialed_at": None}
+                    ).eq("id", call_id).eq("status", "calling").execute()
+                    metrics.increment("voice_calls_error_total")
+                    logger.warning("Outbound call not dialled (call_id=%s): %s", call_id, error)
+                    raise
+                except DialFailedError as error:
+                    supabase.table("outbound_calls").update(
+                        {
+                            "status": error.status,
+                            "sip_status": error.sip_status,
+                            "error_message": str(error),
+                            "ended_at": utc_now(),
+                        }
+                    ).eq("id", call_id).execute()
+                    logger.info("Outbound call not answered (call_id=%s, status=%s)", call_id, error.status)
+                    return {"status": error.status, "call_id": call_id}
+                except Exception as error:
+                    # Unknown failure after the claim: the phone may have rung, so never retry.
+                    supabase.table("outbound_calls").update(
+                        {"status": "failed", "error_message": str(error), "ended_at": utc_now()}
+                    ).eq("id", call_id).execute()
+                    metrics.increment("voice_calls_error_total")
+                    logger.exception("Outbound call failed (call_id=%s, task_id=%s)", call_id, self.request.id)
+                    raise
+                if span is not None:
+                    span.set_attribute("celery.task.status", "answered")
+            # Guarded: on a very short call the agent may already have written the final result.
+            supabase.table("outbound_calls").update(
+                {"status": "answered", "sip_status": "200", "answered_at": utc_now()}
+            ).eq("id", call_id).eq("status", "calling").execute()
+            logger.info("Outbound call answered (call_id=%s, task_id=%s)", call_id, self.request.id)
+            return {"status": "answered", "call_id": call_id}
+    finally:
+        detach_otel_context(token)

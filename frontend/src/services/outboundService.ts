@@ -3,7 +3,7 @@ const API_BASE = import.meta.env.VITE_API_URL || '';
 export interface QueueItem {
   id: string;
   phone: string;
-  status: 'pending' | 'calling' | 'success' | 'failed' | 'cancelled';
+  status: 'pending' | 'calling' | 'answered' | 'success' | 'busy' | 'no_answer' | 'declined' | 'invalid_number' | 'failed' | 'cancelled';
   timestamp: string;
   error?: string;
 }

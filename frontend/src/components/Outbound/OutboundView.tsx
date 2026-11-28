@@ -27,7 +27,7 @@ export const OutboundView: React.FC = () => {
           >
             {tab.icon}
             <span>{tab.label}</span>
-            {tab.id === 'queue' && outbound.queue.some((q: any) => q.status === 'calling') && (
+            {tab.id === 'queue' && outbound.queue.some((q: any) => q.status === 'calling' || q.status === 'answered') && (
               <span className="live-indicator" />
             )}
           </button>

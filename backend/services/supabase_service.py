@@ -1,3 +1,4 @@
+import datetime
 import logging
 
 from prompts.inbound_prompt import DEFAULT_SYSTEM_PROMPT, DEFAULT_GREETING
@@ -96,3 +97,16 @@ async def save_call_log_to_supabase(
         logger.info("Call log saved to Supabase")
     except Exception as e:
         logger.error(f"Error saving call log to Supabase: {e}")
+
+async def record_outbound_call_result(call_id: str) -> None:
+    """Mark an answered outbound call finished. Guarded so it never overwrites a dial failure."""
+    sb = get_supabase_client()
+    if not sb:
+        return
+
+    await execute_query(
+        sb.table("outbound_calls")
+        .update({"status": "success", "ended_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        .eq("id", call_id)
+        .in_("status", ["calling", "answered"])
+    )
