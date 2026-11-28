@@ -1,10 +1,8 @@
-import os
 import logging
 import time
 from fastapi import FastAPI, HTTPException, Body, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
 from typing import List, Optional
@@ -603,24 +601,6 @@ async def update_knowledge(lang: str, data: KnowledgeUpdate):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-
-# Serve frontend static files
-dist_path = os.path.join(os.path.dirname(__file__), "../frontend/dist")
-if os.path.exists(dist_path):
-    app.mount("/assets", StaticFiles(directory=os.path.join(dist_path, "assets")), name="assets")
-
-    @app.get("/{full_path:path}")
-    async def serve_spa(full_path: str):
-        # Prevent intercepting API routes (API routes start with /api)
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404)
-            
-        file_path = os.path.join(dist_path, full_path)
-        if os.path.isfile(file_path):
-            return FileResponse(file_path)
-        
-        # Fallback to index.html for SPA routing
-        return FileResponse(os.path.join(dist_path, "index.html"))
 
 if __name__ == "__main__":
     import uvicorn
