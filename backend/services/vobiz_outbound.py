@@ -5,7 +5,10 @@ import uuid
 import json
 import logging
 from dotenv import load_dotenv
+from google.protobuf.duration_pb2 import Duration
 from livekit import api
+
+from core.config import settings
 
 from core.observability import current_traceparent, set_correlation
 
@@ -116,6 +119,8 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
                     participant_identity=f"sip_{destination_number.replace('+', '')}_{uuid.uuid4().hex[:4]}",
                     participant_name=recipient_name,
                     wait_until_answered=True,
+                    ringing_timeout=Duration(seconds=settings.outbound_ringing_timeout_seconds),
+                    max_call_duration=Duration(seconds=settings.outbound_max_call_seconds),
                 )
             )
         except Exception as error:

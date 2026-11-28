@@ -27,7 +27,8 @@ OpenTelemetry observability stack.
 | --- | --- | --- |
 | `api` | Uvicorn/FastAPI | HTTP control plane: call queueing, configuration, knowledge base, call logs, calendar, health endpoints |
 | `voice-agent` | LiveKit worker (`agent.py`) | LiveKit voice sessions, conversation orchestration, STT/TTS, booking & transfer tools, RAG |
-| `celery-worker` | Celery worker | Asynchronous work: campaign lead import, outbound call execution (via LiveKit SIP) |
+| `celery-worker` | Celery worker | Asynchronous work: campaign lead import and the periodic dispatch |
+| `celery-dialer` | Celery worker on the `dial` queue | Outbound call execution (via LiveKit SIP); waits only until the call is answered |
 | `celery-beat` | Celery beat | Periodic dispatcher that enqueues pending calls inside the calling window |
 | `redis` | Redis 7 | Celery broker, short-lived coordination state, distributed bulk-import lock |
 | `frontend` | Nginx + static build | React/Vite admin panel; proxies `/api` to the `api` service |
@@ -128,6 +129,7 @@ python agent.py dev
 
 # Celery worker + beat (for outbound campaign queue)
 celery -A services.celery_worker.app worker --loglevel=info
+celery -A services.celery_worker.app worker -Q dial --loglevel=info
 celery -A services.celery_worker.app beat --loglevel=info
 ```
 

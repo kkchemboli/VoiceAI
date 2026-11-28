@@ -227,6 +227,23 @@ services:
           # sent, the call is never retried: the phone may already have rung.
           retry_on: not_dialed_only
 
+  celery-dialer:
+    # Same image as celery-worker, started with -Q dial. Runs only
+    # process_outbound_call, which blocks until the call is answered or rings
+    # out, so it cannot starve lead import or dispatch on the default queue.
+    protocol: redis-celery
+    broker: REDIS_URL
+    queue: dial
+    tasks:
+      - name: services.celery_worker.process_outbound_call
+        soft_time_limit_seconds: OUTBOUND_RINGING_TIMEOUT_SECONDS + 60
+        time_limit_seconds: OUTBOUND_RINGING_TIMEOUT_SECONDS + 90
+    call_limits:
+      # Enforced by LiveKit SIP on the dial request, and again by the agent's
+      # own timer in case the SIP limit is not applied.
+      ringing_timeout: OUTBOUND_RINGING_TIMEOUT_SECONDS (default 30)
+      max_call_duration: OUTBOUND_MAX_CALL_SECONDS (default 600)
+
   celery-beat:
     protocol: redis-celery
     broker: REDIS_URL

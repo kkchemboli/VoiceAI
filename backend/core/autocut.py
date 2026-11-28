@@ -56,12 +56,18 @@ async def autocut_monitor(
     agent_is_speaking: list,
     user_is_speaking: list,
     timeout_seconds: int = 60,
+    max_call_seconds: int | None = None,
 ):
-    """End the call after specified seconds of user inactivity."""
+    """End the call after specified seconds of user inactivity, or once it reaches max_call_seconds."""
+    started = time.monotonic()
     while ctx.room.isconnected():
         await asyncio.sleep(5)
 
         if autocut_triggered[0]:
+            continue
+
+        if max_call_seconds and time.monotonic() - started >= max_call_seconds:
+            await hang_up_call(ctx, session, autocut_triggered, "maximum call duration reached")
             continue
 
         if agent_is_speaking[0] or user_is_speaking[0]:

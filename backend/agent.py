@@ -402,11 +402,13 @@ async def entrypoint(ctx: JobContext):
     logger.debug("Waiting for user to answer")
     participant_identity = None
     try:
-        participant = await asyncio.wait_for(ctx.wait_for_participant(), timeout=30)
+        participant = await asyncio.wait_for(
+            ctx.wait_for_participant(), timeout=settings.outbound_ringing_timeout_seconds + 10
+        )
         participant_identity = participant.identity
         logger.info(f"User answered! Identity: {participant_identity}")
     except asyncio.TimeoutError:
-        logger.warning("No answer detected within 30s.")
+        logger.warning("No answer detected before the ringing timeout.")
 
     await session.start(agent, room=ctx.room)
     logger.info("Voice session started; preparing greeting")
@@ -484,6 +486,7 @@ async def entrypoint(ctx: JobContext):
             agent_is_speaking,
             user_is_speaking,
             timeout_seconds=AUTOCUT_TIMEOUT,
+            max_call_seconds=settings.outbound_max_call_seconds if is_outbound else None,
         )
     except Exception as e:
         logger.error(f"Error in autocut monitor: {e}")
