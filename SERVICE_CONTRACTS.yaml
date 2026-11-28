@@ -137,10 +137,17 @@ services:
         idempotency_key: outbound_calls.id
         durable_status_field: outbound_calls.status
         allowed_statuses:
-          - pending
-          - calling
-          - success
-          - failed
+          - pending          # waiting for the dispatcher
+          - queued           # dispatcher sent the one dial task for this row (queued_at)
+          - expired          # that task was never picked up; dispatched again next beat
+          - calling          # claimed by a worker, dial request about to go out (dialed_at)
+          - answered         # callee picked up (answered_at); the agent writes the result
+          - success          # written by the agent when an answered call ends (ended_at)
+          - busy             # SIP 486/600
+          - no_answer        # SIP 408/480/487
+          - declined         # SIP 603
+          - invalid_number   # SIP 404/484/604
+          - failed           # any other failure; sip_status holds the code when there is one
         retry_policy:
           acknowledge_after_execution: true
           reject_on_worker_loss: true
@@ -149,17 +156,25 @@ services:
         schedule_owner: celery-beat
         idempotency_key: outbound_calls.id
         durable_status_field: outbound_calls.status
-        allowed_statuses:
-          - pending
-          - calling
-          - success
-          - failed
+        allowed_statuses: same as import_campaign_leads
+        # The only producer of process_outbound_call. The API and the lead import
+        # insert pending rows and nothing else.
+        single_producer: true
+        batch_limit: DISPATCH_BATCH_SIZE rows in queued at once (default 20)
+        task_expires_seconds: 600
+        enqueue:
+          # Compare-and-swap before sending, so a row gets one task even when
+          # beats overlap or several beat replicas run.
+          method: update where id = ? and status in ('pending', 'expired') set status = 'queued', queued_at = now()
         claim:
-          # Atomic compare-and-swap: the update is guarded by
-          # .eq("status", "pending"), so exactly one worker can move a row to
-          # "calling". Duplicate task delivery is therefore harmless and needs
-          # no extra "dispatched" marker.
-          method: update where id = ? and status = 'pending' set status = 'calling'
+          # Second compare-and-swap in the worker: exactly one task moves a row
+          # to "calling", so a redelivered task is still harmless.
+          method: update where id = ? and status = 'queued' set status = 'calling'
+        expiry:
+          # Rows left in queued longer than task_expires_seconds + 60 had their
+          # task dropped by Celery unrun; the number never rang, so they become
+          # "expired" and are dispatched again.
+          method: update where status = 'queued' and queued_at < now() - 660s set status = 'expired'
         recovery:
           # A row left in "calling" means the worker died mid-dial. It is NOT
           # reset automatically: the number may already have connected and been
@@ -221,6 +236,27 @@ services:
           acknowledge_after_execution: true
           reject_on_worker_loss: true
           prefetch_multiplier: 1
+          # Retried only on NotDialedError, raised before the SIP dial request is
+          # sent; the row goes back to pending first. Once the dial request is
+          # sent, the call is never retried: the phone may already have rung.
+          retry_on: not_dialed_only
+
+  celery-dialer:
+    # Same image as celery-worker, started with -Q dial. Runs only
+    # process_outbound_call, which blocks until the call is answered or rings
+    # out, so it cannot starve lead import or dispatch on the default queue.
+    protocol: redis-celery
+    broker: REDIS_URL
+    queue: dial
+    tasks:
+      - name: services.celery_worker.process_outbound_call
+        soft_time_limit_seconds: OUTBOUND_RINGING_TIMEOUT_SECONDS + 60
+        time_limit_seconds: OUTBOUND_RINGING_TIMEOUT_SECONDS + 90
+    call_limits:
+      # Enforced by LiveKit SIP on the dial request, and again by the agent's
+      # own timer in case the SIP limit is not applied.
+      ringing_timeout: OUTBOUND_RINGING_TIMEOUT_SECONDS (default 30)
+      max_call_duration: OUTBOUND_MAX_CALL_SECONDS (default 600)
 
   celery-beat:
     protocol: redis-celery
@@ -228,11 +264,10 @@ services:
     # Run EXACTLY ONE instance. There is no distributed scheduler and no leader
     # election here, so N replicas means N dispatches per interval.
     #
-    # This is wasteful but not corrupting: the claim above is an atomic
-    # compare-and-swap, so the extra tasks find every row already claimed and
-    # exit as "skipped". The cost is amplified task volume and log noise, not
-    # duplicate dialling. Do not "fix" it by adding a lock unless you also
-    # accept that a lost lock stalls the queue.
+    # Extra replicas no longer send duplicate tasks: the pending -> queued
+    # compare-and-swap lets only one beat enqueue each row. They still double
+    # the dispatcher's reads. Do not "fix" that by adding a lock unless you
+    # also accept that a lost lock stalls the queue.
     singleton: true
     max_replicas: 1
     schedules:
@@ -287,6 +322,9 @@ identifiers:
   # (observed values: completed, Completed, booked) and never dial outcomes, so a
   # dialled call that never connected leaves no call_logs row at all -- the
   # stuck-calling row above is exactly that case.
+  # Since 2026-11-28 the dial outcome is on outbound_calls itself (status,
+  # sip_status, dialed_at, answered_at, ended_at), so a call that never
+  # connected is still recorded there.
   #
   # What this entry does NOT claim: whether call_id actually reaches Langfuse.
   # That path runs through LiveKit job metadata and was not traced here. The

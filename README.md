@@ -27,7 +27,8 @@ OpenTelemetry observability stack.
 | --- | --- | --- |
 | `api` | Uvicorn/FastAPI | HTTP control plane: call queueing, configuration, knowledge base, call logs, calendar, health endpoints |
 | `voice-agent` | LiveKit worker (`agent.py`) | LiveKit voice sessions, conversation orchestration, STT/TTS, booking & transfer tools, RAG |
-| `celery-worker` | Celery worker | Asynchronous work: campaign lead import, outbound call execution (via LiveKit SIP) |
+| `celery-worker` | Celery worker | Asynchronous work: campaign lead import and the periodic dispatch |
+| `celery-dialer` | Celery worker on the `dial` queue | Outbound call execution (via LiveKit SIP); waits only until the call is answered |
 | `celery-beat` | Celery beat | Periodic dispatcher that enqueues pending calls inside the calling window |
 | `redis` | Redis 7 | Celery broker, short-lived coordination state, distributed bulk-import lock |
 | `frontend` | Nginx + static build | React/Vite admin panel; proxies `/api` to the `api` service |
@@ -126,6 +127,7 @@ python agent.py dev
 
 # Celery worker + beat (for outbound campaign queue)
 celery -A services.celery_worker.app worker --loglevel=info
+celery -A services.celery_worker.app worker -Q dial --loglevel=info
 celery -A services.celery_worker.app beat --loglevel=info
 ```
 
@@ -167,14 +169,18 @@ docker build -f Dockerfile.backend --target celery-beat -t expert-inst-celery-be
 
 1. In the admin panel, save a public **Google Sheets** URL (or set `GOOGLE_SHEET_URL`).
 2. Click **Start Massive Sequential Dialing** → the API enqueues `import_campaign_leads`.
-3. A distributed Redis lock prevents concurrent imports; each valid row is inserted into
-   Supabase as a `pending` call and a dial task is enqueued per lead.
-4. `celery-beat` runs every minute and dispatches pending calls **only between 08:00–20:00 IST**.
-5. `process_outbound_call` claims the record (pending → calling), dials the number via LiveKit SIP
-   + Vobiz, and the `voice-agent` worker runs the conversation in the room.
-6. On completion the record is set to `success`/`failed` and surfaced in the admin queue view.
+3. A distributed Redis lock prevents concurrent imports; each valid row whose number is not
+   already in the queue is inserted into Supabase as a `pending` call.
+4. `celery-beat` runs every minute and, **only between 08:00–20:00 IST**, moves up to
+   `DISPATCH_BATCH_SIZE` rows to `queued` and sends one dial task for each. It is the only
+   producer of dial tasks. A task not started within 10 minutes is dropped and its row becomes
+   `expired`, then is dispatched again.
+5. `process_outbound_call` claims the record (queued → calling), dials via LiveKit SIP + Vobiz
+   and waits until the call is answered (`answered`) or fails (`busy`, `no_answer`, `declined`,
+   `invalid_number`, `failed`). It is retried only if the dial request was never sent.
+6. The `voice-agent` runs the conversation and marks the record `success` when it ends.
 
-Calls can also be triggered manually (`/api/outbound/call`) or in batches (`/api/outbound/batch`).
+Calls can also be added manually (`/api/outbound/call`) or in batches (`/api/outbound/batch`); the dispatcher dials them on its next beat.
 
 ## Telephony Integration
 

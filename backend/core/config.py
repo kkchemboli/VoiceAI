@@ -58,6 +58,9 @@ class Settings:
     # beyond that is shed by CPU-based admission control at load_threshold.
     voice_num_idle_processes: int
     voice_load_threshold: float
+    # Outbound call limits, enforced by LiveKit SIP and again by the agent's own timer.
+    outbound_ringing_timeout_seconds: int
+    outbound_max_call_seconds: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -89,6 +92,8 @@ class Settings:
                 0, _int_or(os.getenv("VOICE_NUM_IDLE_PROCESSES"), 4)
             ),
             voice_load_threshold=_float_or(os.getenv("VOICE_LOAD_THRESHOLD"), 0.7),
+            outbound_ringing_timeout_seconds=_int_or(os.getenv("OUTBOUND_RINGING_TIMEOUT_SECONDS"), 30),
+            outbound_max_call_seconds=_int_or(os.getenv("OUTBOUND_MAX_CALL_SECONDS"), 600),
         )
 
 

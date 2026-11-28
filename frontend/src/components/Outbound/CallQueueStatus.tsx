@@ -16,8 +16,13 @@ export const CallQueueStatus: React.FC<CallQueueStatusProps> = ({
   const getStatusIcon = (status: string) => {
     switch (status) {
       case 'success': return <CheckCircle2 size={16} className="text-green" />;
-      case 'failed': return <XCircle size={16} className="text-red" />;
-      case 'calling': return <Loader2 size={16} className="animate-spin text-blue" />;
+      case 'failed':
+      case 'busy':
+      case 'no_answer':
+      case 'declined':
+      case 'invalid_number': return <XCircle size={16} className="text-red" />;
+      case 'calling':
+      case 'answered': return <Loader2 size={16} className="animate-spin text-blue" />;
       default: return <Clock size={16} className="text-gray" />;
     }
   };

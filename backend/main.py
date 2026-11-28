@@ -191,7 +191,7 @@ class SheetUrlUpdate(BaseModel):
 
 @app.post("/api/outbound/call")
 async def trigger_outbound_call(request: CallRequest):
-    """Persist and enqueue a single outbound call."""
+    """Persist a single outbound call for the dispatcher to dial."""
     if not supabase:
         raise HTTPException(status_code=503, detail="Supabase is required for queued outbound calls")
     try:
@@ -203,23 +203,19 @@ async def trigger_outbound_call(request: CallRequest):
         )
         call_record_id = response.data[0]["id"]
         set_correlation(call_id=str(call_record_id))
-        task = celery_app.send_task(
-            "services.celery_worker.process_outbound_call",
-            args=[call_record_id],
-            headers=celery_task_headers(call_id=str(call_record_id)),
-        )
-        return {"success": True, "call_id": call_record_id, "task_id": task.id}
+        # dispatch_pending_calls is the only producer of dial tasks; it picks this row up within a minute.
+        return {"success": True, "call_id": call_record_id}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/outbound/batch")
 async def trigger_batch_calls(request: BatchCallRequest):
-    """Persist and enqueue multiple outbound calls."""
+    """Persist multiple outbound calls for the dispatcher to dial."""
     if not supabase:
         raise HTTPException(status_code=503, detail="Supabase is required for queued outbound calls")
     try:
-        task_ids = []
+        call_ids = []
         for phone in request.phone_numbers:
             response = await execute_query(
                 supabase.table("outbound_calls").insert({
@@ -227,15 +223,8 @@ async def trigger_batch_calls(request: BatchCallRequest):
                     "status": "pending",
                 })
             )
-            call_record_id = response.data[0]["id"]
-            set_correlation(call_id=str(call_record_id))
-            task = celery_app.send_task(
-                "services.celery_worker.process_outbound_call",
-                args=[call_record_id],
-                headers=celery_task_headers(call_id=str(call_record_id)),
-            )
-            task_ids.append(task.id)
-        return {"success": True, "task_ids": task_ids, "count": len(task_ids)}
+            call_ids.append(response.data[0]["id"])
+        return {"success": True, "call_ids": call_ids, "count": len(call_ids)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -271,7 +260,7 @@ async def get_outbound_queue():
 
 @app.post("/api/outbound/bulk-dial")
 async def trigger_bulk_dialer():
-    """Enqueue the campaign lead import, which inserts leads and dispatches per-call dial tasks."""
+    """Enqueue the campaign lead import, which inserts leads as pending rows for the dispatcher."""
     if not await get_sheet_url():
         raise HTTPException(
             status_code=400,

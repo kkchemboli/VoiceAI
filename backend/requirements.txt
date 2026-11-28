@@ -127,4 +127,6 @@ zipp==3.23.0
 zstandard==0.25.0
 celery==5.4.0
 redis==5.0.3
+# kombu 5.7+ requires redis-py>=6.1 and crash-loops every Celery service against redis==5.0.3.
+kombu==5.5.4
 pytz==2024.1

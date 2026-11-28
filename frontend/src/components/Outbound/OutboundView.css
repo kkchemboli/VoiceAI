@@ -289,9 +289,9 @@
 }
 
 .status-text.success { color: #10b981; }
-.status-text.failed { color: #ef4444; }
-.status-text.calling { color: #3b82f6; }
-.status-text.pending { color: #a1a1aa; }
+.status-text.failed, .status-text.busy, .status-text.no_answer, .status-text.declined, .status-text.invalid_number { color: #ef4444; }
+.status-text.calling, .status-text.answered { color: #3b82f6; }
+.status-text.pending, .status-text.queued, .status-text.expired { color: #a1a1aa; }
 
 .refresh-icon-btn {
     margin-left: auto;

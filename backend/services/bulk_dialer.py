@@ -40,12 +40,24 @@ async def fetch_sheet_data(url):
                 return None
 
 
+async def existing_phone_numbers(supabase, phones):
+    """Phone numbers that already have an outbound_calls row."""
+    found = set()
+    unique = sorted(set(phones))
+    for start in range(0, len(unique), 100):  # keep the IN list well inside URL limits
+        response = await execute_query(
+            supabase.table("outbound_calls").select("phone_number").in_("phone_number", unique[start:start + 100])
+        )
+        found.update(row["phone_number"] for row in response.data or [])
+    return found
+
+
 async def run_bulk_dialer():
     """
     Import leads from the Google Sheet into the outbound_calls queue.
 
-    Each validated row is inserted as a 'pending' outbound call and the
-    created call_id is returned so the caller can enqueue that call's task.
+    Each validated row whose number is not already queued is inserted as a
+    'pending' outbound call. Returns the created call_ids.
     """
     sheet_url = await get_sheet_url()
     if not sheet_url:
@@ -88,8 +100,7 @@ async def run_bulk_dialer():
         logger.error("Supabase client is not initialized. Cannot import leads.")
         return []
 
-    call_ids = []
-    count = 0
+    leads = []
     failed_count = 0
     for row in reader:
         name = row.get(name_col, "Student") if name_col else "Student"
@@ -108,6 +119,18 @@ async def run_bulk_dialer():
             failed_count += 1
             logger.error(f"Skipped row with invalid phone number: {name} ({raw_phone})")
             continue
+        leads.append((name, phone, course))
+
+    # Re-importing the sheet must not call anyone twice: skip numbers already in the queue, in any status.
+    seen = await existing_phone_numbers(supabase, [phone for _, phone, _ in leads])
+    call_ids = []
+    count = 0
+    duplicate_count = 0
+    for name, phone, course in leads:
+        if phone in seen:
+            duplicate_count += 1
+            continue
+        seen.add(phone)
 
         prompt = f"Dialing {name} ({phone}) for course: {course}..."
         logger.info("Bulk dialer prompt generated", extra={"prompt": prompt})
@@ -133,6 +156,8 @@ async def run_bulk_dialer():
             failed_count += 1
             logger.error(f"Failed to create Supabase record for {name}: {e}")
 
+    if duplicate_count:
+        logger.info("Skipped numbers already in the call queue", extra={"duplicate_count": duplicate_count})
     logger.info("Bulk call import complete", extra={"count": count})
     if failed_count > 0:
         logger.warning("Bulk call import had failures", extra={"failed_count": failed_count})

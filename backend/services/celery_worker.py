@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 from services.supabase_client import get_supabase_client
 from services.bulk_dialer import run_bulk_dialer
-from services.vobiz_outbound import make_outbound_call
+from services.vobiz_outbound import DialFailedError, NotDialedError, make_outbound_call
 from core.config import settings
 from core.observability import (
     attach_otel_context,
@@ -50,6 +50,8 @@ app.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
+    # Dial tasks block while the phone rings; keep them off the queue that runs import and dispatch.
+    task_routes={"services.celery_worker.process_outbound_call": {"queue": "dial"}},
 )
 
 app.conf.beat_schedule = {
@@ -63,11 +65,15 @@ app.conf.timezone = 'UTC'
 SUPABASE_URL = settings.supabase_url
 SUPABASE_KEY = settings.supabase_key
 
-# A dialled call that is still marked "calling" after this long means the worker
-# died mid-call. Comfortably longer than any real call, so a healthy call never
-# trips it. Age is measured from created_at, which over-states calling age, so
-# this threshold has to sit above the longest plausible call rather than at it.
+# A call still "calling" or "answered" this long after dialed_at means a worker or
+# the agent died before writing the result. Comfortably longer than any real call.
 STUCK_CALL_AGE_SECONDS = 900  # 15 minutes
+
+# At most this many rows sit in "queued" at once; each beat tops the queue back up.
+DISPATCH_BATCH_SIZE = int(os.getenv("DISPATCH_BATCH_SIZE", "20"))
+# Celery drops a dial task not started within this. Its row is then marked "expired"
+# by the next beat and dispatched again, so a backlog never dials stale work.
+DIAL_TASK_EXPIRES_SECONDS = 600
 
 supabase = get_supabase_client()
 
@@ -80,7 +86,7 @@ def in_calling_window() -> bool:
 
 @app.task(bind=True)
 def import_campaign_leads(self):
-    """Import leads from the campaign sheet and enqueue one dial task per lead."""
+    """Import leads from the campaign sheet as pending rows. dispatch_pending_calls dials them."""
     token = attach_otel_context(extract_otel_context(self.request.headers))
     try:
         with correlation_context(task_id=self.request.id):
@@ -90,7 +96,7 @@ def import_campaign_leads(self):
             lock_token = acquire_lock(redis_client, BULK_IMPORT_LOCK, BULK_IMPORT_LOCK_TTL_SECONDS)
             if lock_token is None:
                 logger.info("Another bulk import is already running (task_id=%s). Skipping.", self.request.id)
-                return {"imported": 0, "enqueued": 0, "skipped": "already_running"}
+                return {"imported": 0, "skipped": "already_running"}
 
             try:
                 with start_span(
@@ -98,20 +104,10 @@ def import_campaign_leads(self):
                     {"celery.task_id": self.request.id},
                 ) as span:
                     call_ids = asyncio.run(run_bulk_dialer())
-                    for call_id in call_ids:
-                        task = process_outbound_call.apply_async(
-                            args=[call_id],
-                            headers=celery_task_headers(call_id=str(call_id)),
-                        )
-                        logger.info(
-                            "Enqueued outbound call task (call_id=%s, task_id=%s)",
-                            call_id,
-                            task.id,
-                        )
                     if span is not None:
                         span.set_attribute("celery.leads_imported", len(call_ids))
                 logger.info("Campaign lead import completed (task_id=%s)", self.request.id)
-                return {"imported": len(call_ids), "enqueued": len(call_ids)}
+                return {"imported": len(call_ids)}
             except Exception as error:
                 logger.exception("Campaign lead import failed (task_id=%s)", self.request.id)
                 raise
@@ -122,28 +118,20 @@ def import_campaign_leads(self):
 
 
 def record_inflight_gauges() -> None:
-    """Gauge calls that are mid-dial, so a crashed worker is visible.
-
-    A row in "calling" whose worker died is invisible to every existing signal:
-    it is not pending, so it does not show up in the backlog gauge, and no task
-    is running, so no error is recorded. These two gauges are the only way to
-    see it.
+    """Gauge calls that are dialled but have no result yet, so a crashed worker or agent is visible.
 
     Deliberately NOT auto-recovered. Resetting a stuck row to "pending" would
     re-dial a number that may have already connected and been transferred, so a
     stuck call is a human decision, not a retry. See SERVICE_CONTRACTS.yaml.
 
-    Age is measured from created_at, not from the moment of the claim, because
-    nothing records claim time (there is no started_at column and no migration to
-    add one). created_at age is therefore an UPPER BOUND on calling age, which
-    errs toward alerting earlier, never toward a false alarm: a call cannot
-    legitimately still be dialling once its row is this old.
+    Age is measured from dialed_at, falling back to created_at for rows dialled
+    before that column existed.
     """
     try:
         response = (
             supabase.table("outbound_calls")
-            .select("id, created_at")
-            .eq("status", "calling")
+            .select("id, created_at, dialed_at")
+            .in_("status", ["calling", "answered"])
             .execute()
         )
     except Exception as error:
@@ -157,11 +145,11 @@ def record_inflight_gauges() -> None:
     now = datetime.datetime.now(datetime.timezone.utc)
     oldest = 0.0
     for row in rows:
-        created_at = row.get("created_at")
-        if not created_at:
+        started = row.get("dialed_at") or row.get("created_at")
+        if not started:
             continue
         try:
-            stamp = datetime.datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+            stamp = datetime.datetime.fromisoformat(str(started).replace("Z", "+00:00"))
         except ValueError:
             continue
         if stamp.tzinfo is None:
@@ -171,11 +159,28 @@ def record_inflight_gauges() -> None:
     metrics.record("voice_calls_inflight_oldest_seconds", oldest)
     if oldest > STUCK_CALL_AGE_SECONDS:
         logger.error(
-            "%d call(s) still marked calling; oldest is %.0fs old. These need manual "
+            "%d call(s) dialled with no result yet; oldest is %.0fs old. These need manual "
             "inspection -- do NOT reset them to pending, that re-dials the number.",
             len(rows),
             oldest,
         )
+
+
+def expire_stale_queued() -> None:
+    """Mark rows whose dial task Celery has already dropped as "expired", so they get dispatched again."""
+    cutoff = (
+        datetime.datetime.now(datetime.timezone.utc)
+        - datetime.timedelta(seconds=DIAL_TASK_EXPIRES_SECONDS + 60)
+    ).isoformat()
+    expired = (
+        supabase.table("outbound_calls")
+        .update({"status": "expired"})
+        .eq("status", "queued")
+        .lt("queued_at", cutoff)
+        .execute()
+    ).data or []
+    if expired:
+        logger.warning("%d queued call(s) were never picked up and expired.", len(expired))
 
 
 @app.task(bind=True)
@@ -196,32 +201,44 @@ def dispatch_pending_calls(self):
                 return {"dispatched": 0}
 
             try:
-                response = (
+                expire_stale_queued()
+                pending = (
                     supabase.table("outbound_calls")
                     .select("id")
-                    .eq("status", "pending")
+                    .in_("status", ["pending", "expired"])
                     .order("created_at")
                     .execute()
-                )
+                ).data or []
+                queued = (
+                    supabase.table("outbound_calls").select("id").eq("status", "queued").execute()
+                ).data or []
                 # A worker that crashes mid-burst leaves rows stuck in "pending".
                 # This is THE backlog signal for the "last call" debuggability
                 # guarantee — gauge what the dispatcher actually sees at each
                 # beat, so alerts measure truth, not a fabricated queue depth.
-                metrics.record("voice_calls_pending_total", float(len(response.data)))
-                metrics.record("voice_calls_queued_gauge", float(len(response.data)))
+                metrics.record("voice_calls_pending_total", float(len(pending)))
+                metrics.record("voice_calls_queued_gauge", float(len(queued)))
 
                 record_inflight_gauges()
 
-                if not response.data:
-                    logger.info("No pending calls found in the queue.")
-                    return {"dispatched": 0}
-
+                room = max(0, DISPATCH_BATCH_SIZE - len(queued))
                 dispatched = 0
-                for record in response.data:
+                for record in pending[:room]:
                     call_id = record["id"]
+                    # The status move is the enqueue decision: only the beat that wins it sends a task.
+                    claimed = (
+                        supabase.table("outbound_calls")
+                        .update({"status": "queued", "queued_at": utc_now()})
+                        .eq("id", call_id)
+                        .in_("status", ["pending", "expired"])
+                        .execute()
+                    )
+                    if not claimed.data:
+                        continue
                     task = process_outbound_call.apply_async(
                         args=[call_id],
                         headers=celery_task_headers(call_id=str(call_id)),
+                        expires=DIAL_TASK_EXPIRES_SECONDS,
                     )
                     dispatched += 1
                     logger.info(
@@ -238,77 +255,117 @@ def dispatch_pending_calls(self):
         detach_otel_context(token)
 
 
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 @app.task(
     bind=True,
-    autoretry_for=(Exception,),
+    autoretry_for=(NotDialedError,),
     retry_backoff=True,
     retry_backoff_max=300,
     max_retries=3,
+    # The task only lives until the call is answered, so ringing time plus API slack bounds it.
+    soft_time_limit=settings.outbound_ringing_timeout_seconds + 60,
+    time_limit=settings.outbound_ringing_timeout_seconds + 90,
 )
 def process_outbound_call(self, call_id: str):
-    """Claim and execute one durable outbound call exactly once per status transition."""
-    if not in_calling_window():
-        logger.info("Outside calling window, deferring (call_id=%s)", call_id)
-        return {"status": "deferred", "call_id": call_id}
-
+    """Claim one outbound call and dial it. Retries only when the number was never dialled."""
     if not supabase:
         raise RuntimeError("Supabase client is not initialized")
 
-    response = supabase.table("outbound_calls").select("*").eq("id", call_id).limit(1).execute()
+    if not in_calling_window():
+        # Hand it back to the dispatcher, which re-queues it once the window opens.
+        supabase.table("outbound_calls").update({"status": "pending"}).eq("id", call_id).eq("status", "queued").execute()
+        logger.info("Outside calling window, deferring (call_id=%s)", call_id)
+        return {"status": "deferred", "call_id": call_id}
+
+    try:
+        response = supabase.table("outbound_calls").select("*").eq("id", call_id).limit(1).execute()
+    except Exception as error:
+        raise NotDialedError(str(error)) from error
     if not response.data:
         logger.warning("Outbound call record not found (call_id=%s)", call_id)
         return {"status": "missing", "call_id": call_id}
 
     record = response.data[0]
-    if record.get("status") != "pending":
+    if record.get("status") != "queued":
         logger.info(
-            "Skipping outbound call that is no longer pending (call_id=%s, status=%s)",
+            "Skipping outbound call that is no longer queued (call_id=%s, status=%s)",
             call_id,
             record.get("status"),
         )
         return {"status": "skipped", "call_id": call_id}
 
-    claimed = (
-        supabase.table("outbound_calls")
-        .update({"status": "calling"})
-        .eq("id", call_id)
-        .eq("status", "pending")
-        .execute()
-    )
+    try:
+        claimed = (
+            supabase.table("outbound_calls")
+            .update({"status": "calling", "dialed_at": utc_now()})
+            .eq("id", call_id)
+            .eq("status", "queued")
+            .execute()
+        )
+    except Exception as error:
+        raise NotDialedError(str(error)) from error
     if not claimed.data:
         logger.info("Outbound call was claimed by another worker (call_id=%s)", call_id)
         return {"status": "skipped", "call_id": call_id}
 
+    parent_ctx = extract_otel_context(self.request.headers)
+    token = attach_otel_context(parent_ctx)
     try:
-        parent_ctx = extract_otel_context(self.request.headers)
-        token = attach_otel_context(parent_ctx)
-        try:
-            with correlation_context(call_id=str(call_id), task_id=self.request.id):
-                with start_span(
-                    "celery.process_outbound_call",
-                    {"celery.task_id": self.request.id, "call.id": str(call_id)},
-                    context=parent_ctx,
-                ) as span:
+        with correlation_context(call_id=str(call_id), task_id=self.request.id):
+            with start_span(
+                "celery.process_outbound_call",
+                {"celery.task_id": self.request.id, "call.id": str(call_id)},
+                context=parent_ctx,
+            ) as span:
+                try:
                     asyncio.run(
                         make_outbound_call(
                             record["phone_number"],
                             record.get("name", "Student"),
                             record.get("course", "our training programs"),
-                            wait_for_completion=True,
                             call_id=str(call_id),
                         )
                     )
-                    if span is not None:
-                        span.set_attribute("celery.task.status", "success")
-                supabase.table("outbound_calls").update({"status": "success"}).eq("id", call_id).execute()
-                logger.info("Outbound call completed (call_id=%s, task_id=%s)", call_id, self.request.id)
-                return {"status": "success", "call_id": call_id}
-        finally:
-            detach_otel_context(token)
-    except Exception as error:
-        supabase.table("outbound_calls").update(
-            {"status": "failed", "error_message": str(error)}
-        ).eq("id", call_id).execute()
-        metrics.increment("voice_calls_error_total")
-        logger.exception("Outbound call failed (call_id=%s, task_id=%s)", call_id, self.request.id)
-        raise
+                except NotDialedError as error:
+                    out_of_retries = self.request.retries >= self.max_retries
+                    # Hand the row back to the retry that Celery is about to schedule.
+                    supabase.table("outbound_calls").update(
+                        {"status": "failed", "error_message": str(error)}
+                        if out_of_retries
+                        else {"status": "queued", "dialed_at": None}
+                    ).eq("id", call_id).eq("status", "calling").execute()
+                    metrics.increment("voice_calls_error_total")
+                    logger.warning("Outbound call not dialled (call_id=%s): %s", call_id, error)
+                    raise
+                except DialFailedError as error:
+                    supabase.table("outbound_calls").update(
+                        {
+                            "status": error.status,
+                            "sip_status": error.sip_status,
+                            "error_message": str(error),
+                            "ended_at": utc_now(),
+                        }
+                    ).eq("id", call_id).execute()
+                    logger.info("Outbound call not answered (call_id=%s, status=%s)", call_id, error.status)
+                    return {"status": error.status, "call_id": call_id}
+                except Exception as error:
+                    # Unknown failure after the claim: the phone may have rung, so never retry.
+                    supabase.table("outbound_calls").update(
+                        {"status": "failed", "error_message": str(error), "ended_at": utc_now()}
+                    ).eq("id", call_id).execute()
+                    metrics.increment("voice_calls_error_total")
+                    logger.exception("Outbound call failed (call_id=%s, task_id=%s)", call_id, self.request.id)
+                    raise
+                if span is not None:
+                    span.set_attribute("celery.task.status", "answered")
+            # Guarded: on a very short call the agent may already have written the final result.
+            supabase.table("outbound_calls").update(
+                {"status": "answered", "sip_status": "200", "answered_at": utc_now()}
+            ).eq("id", call_id).eq("status", "calling").execute()
+            logger.info("Outbound call answered (call_id=%s, task_id=%s)", call_id, self.request.id)
+            return {"status": "answered", "call_id": call_id}
+    finally:
+        detach_otel_context(token)
