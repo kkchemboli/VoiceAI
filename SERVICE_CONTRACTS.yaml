@@ -160,7 +160,15 @@ services:
         # The only producer of process_outbound_call. The API and the lead import
         # insert pending rows and nothing else.
         single_producer: true
-        batch_limit: DISPATCH_BATCH_SIZE rows in queued at once (default 20)
+        # The SIP plan's channel limit. Busy lines are rows queued, rows calling within
+        # ringing timeout + 60s of dialed_at, and rows answered within max call + 60s of
+        # answered_at. Older calling/answered rows are stuck, not live, so they hold no line.
+        concurrency_limit: MAX_CONCURRENT_CALLS minus busy lines (default 3)
+        agent_gate:
+          # The dialer waits up to 15s for an agent to join the room before dialling.
+          # If none joins (all full), the room is deleted and the row goes back to
+          # pending without using a retry; the number never rang.
+          no_agent_status: pending
         task_expires_seconds: 600
         enqueue:
           # Compare-and-swap before sending, so a row gets one task even when

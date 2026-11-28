@@ -172,10 +172,13 @@ docker build -f Dockerfile.backend --target celery-beat -t expert-inst-celery-be
 3. A distributed Redis lock prevents concurrent imports; each valid row whose number is not
    already in the queue is inserted into Supabase as a `pending` call.
 4. `celery-beat` runs every minute and, **only between 08:00–20:00 IST**, moves up to
-   `DISPATCH_BATCH_SIZE` rows to `queued` and sends one dial task for each. It is the only
+   rows to `queued` and sends one dial task for each, never more calls queued, ringing or live
+   than `MAX_CONCURRENT_CALLS` (your SIP plan's channel limit, default 3). It is the only
    producer of dial tasks. A task not started within 10 minutes is dropped and its row becomes
    `expired`, then is dispatched again.
-5. `process_outbound_call` claims the record (queued → calling), dials via LiveKit SIP + Vobiz
+5. `process_outbound_call` claims the record (queued → calling), waits for a voice agent to join
+   the room (if none is free within 15 s the row goes back to `pending` and the number never
+   rings), dials via LiveKit SIP + Vobiz
    and waits until the call is answered (`answered`) or fails (`busy`, `no_answer`, `declined`,
    `invalid_number`, `failed`). It is retried only if the dial request was never sent.
 6. The `voice-agent` runs the conversation and marks the record `success` when it ends.

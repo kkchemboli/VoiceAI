@@ -92,9 +92,12 @@ def test_sip_code_mapping(code, status):
     assert (err.status, err.sip_status) == (status, code)
 
 
-def lkapi_mock(dispatch_error=None, dial_error=None):
+def lkapi_mock(dispatch_error=None, dial_error=None, agent=True):
     lk = mock.MagicMock()
     lk.agent_dispatch.create_dispatch = mock.AsyncMock(side_effect=dispatch_error, return_value=mock.Mock(id="d"))
+    kinds = [api.ParticipantInfo.Kind.AGENT] if agent else []
+    lk.room.list_participants = mock.AsyncMock(return_value=mock.Mock(participants=[mock.Mock(kind=k) for k in kinds]))
+    lk.room.delete_room = mock.AsyncMock()
     lk.sip.create_sip_participant = mock.AsyncMock(side_effect=dial_error, return_value=mock.Mock(sip_call_id="s"))
     lk.aclose = mock.AsyncMock()
     return lk
@@ -119,6 +122,45 @@ def test_dispatch_failure_is_not_dialled(lk_env):
     with mock.patch.object(vobiz_outbound.api, "LiveKitAPI", return_value=lk), pytest.raises(NotDialedError):
         asyncio.run(vobiz_outbound.make_outbound_call("9999999999"))
     lk.sip.create_sip_participant.assert_not_called()
+
+
+@pytest.fixture
+def instant_wait(monkeypatch):
+    monkeypatch.setattr(vobiz_outbound, "AGENT_JOIN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(vobiz_outbound.asyncio, "sleep", mock.AsyncMock())
+
+
+def test_no_agent_means_no_dial_and_room_deleted(lk_env, instant_wait):
+    lk = lkapi_mock(agent=False)
+    with mock.patch.object(vobiz_outbound.api, "LiveKitAPI", return_value=lk), pytest.raises(vobiz_outbound.NoAgentAvailableError):
+        asyncio.run(vobiz_outbound.make_outbound_call("9999999999"))
+    lk.sip.create_sip_participant.assert_not_called()
+    lk.room.delete_room.assert_awaited_once()
+
+
+def test_dial_waits_until_agent_joins(lk_env, instant_wait):
+    lk = lkapi_mock()
+    missing = api.TwirpError("not_found", "room does not exist", status=404)
+    joined = lk.room.list_participants.return_value
+    lk.room.list_participants.side_effect = [missing, mock.Mock(participants=[]), joined]
+    # Generous timeout: sleep is mocked out, so the three polls take microseconds.
+    with mock.patch.object(vobiz_outbound, "AGENT_JOIN_TIMEOUT_SECONDS", 5), \
+            mock.patch.object(vobiz_outbound.api, "LiveKitAPI", return_value=lk):
+        asyncio.run(vobiz_outbound.make_outbound_call("9999999999"))
+    assert lk.room.list_participants.await_count == 3
+    lk.sip.create_sip_participant.assert_awaited_once()
+
+
+def test_no_agent_returns_row_to_pending_without_using_a_retry(db):
+    calls = []
+
+    async def full(*_, **__):
+        calls.append(1)
+        raise vobiz_outbound.NoAgentAvailableError("all agents full")
+
+    assert run(full).result["status"] == "no_agent"
+    assert len(calls) == 1
+    assert db.rows[0]["status"] == "pending" and db.rows[0]["dialed_at"] is None
 
 
 def test_sip_failure_is_dial_failed(lk_env):

@@ -26,6 +26,10 @@ class FakeQuery:
         self.filters.append(lambda r: r.get(col) is not None and r.get(col) < val)
         return self
 
+    def gt(self, col, val):
+        self.filters.append(lambda r: r.get(col) is not None and r.get(col) > val)
+        return self
+
     def order(self, *_ , **__):
         return self
 
