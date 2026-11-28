@@ -12,7 +12,7 @@ from services.vobiz_outbound import DialFailedError, NotDialedError
 
 @pytest.fixture
 def db(monkeypatch):
-    fake = FakeSupabase([{"id": "1", "phone_number": "+919999999999", "status": "pending"}])
+    fake = FakeSupabase([{"id": "1", "phone_number": "+919999999999", "status": "queued"}])
     monkeypatch.setattr(worker, "supabase", fake)
     monkeypatch.setattr(worker, "in_calling_window", lambda: True)
     return fake

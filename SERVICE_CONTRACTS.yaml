@@ -137,7 +137,9 @@ services:
         idempotency_key: outbound_calls.id
         durable_status_field: outbound_calls.status
         allowed_statuses:
-          - pending
+          - pending          # waiting for the dispatcher
+          - queued           # dispatcher sent the one dial task for this row (queued_at)
+          - expired          # that task was never picked up; dispatched again next beat
           - calling          # claimed by a worker, dial request about to go out (dialed_at)
           - answered         # callee picked up (answered_at); the agent writes the result
           - success          # written by the agent when an answered call ends (ended_at)
@@ -155,12 +157,24 @@ services:
         idempotency_key: outbound_calls.id
         durable_status_field: outbound_calls.status
         allowed_statuses: same as import_campaign_leads
+        # The only producer of process_outbound_call. The API and the lead import
+        # insert pending rows and nothing else.
+        single_producer: true
+        batch_limit: DISPATCH_BATCH_SIZE rows in queued at once (default 20)
+        task_expires_seconds: 600
+        enqueue:
+          # Compare-and-swap before sending, so a row gets one task even when
+          # beats overlap or several beat replicas run.
+          method: update where id = ? and status in ('pending', 'expired') set status = 'queued', queued_at = now()
         claim:
-          # Atomic compare-and-swap: the update is guarded by
-          # .eq("status", "pending"), so exactly one worker can move a row to
-          # "calling". Duplicate task delivery is therefore harmless and needs
-          # no extra "dispatched" marker.
-          method: update where id = ? and status = 'pending' set status = 'calling'
+          # Second compare-and-swap in the worker: exactly one task moves a row
+          # to "calling", so a redelivered task is still harmless.
+          method: update where id = ? and status = 'queued' set status = 'calling'
+        expiry:
+          # Rows left in queued longer than task_expires_seconds + 60 had their
+          # task dropped by Celery unrun; the number never rang, so they become
+          # "expired" and are dispatched again.
+          method: update where status = 'queued' and queued_at < now() - 660s set status = 'expired'
         recovery:
           # A row left in "calling" means the worker died mid-dial. It is NOT
           # reset automatically: the number may already have connected and been
@@ -250,11 +264,10 @@ services:
     # Run EXACTLY ONE instance. There is no distributed scheduler and no leader
     # election here, so N replicas means N dispatches per interval.
     #
-    # This is wasteful but not corrupting: the claim above is an atomic
-    # compare-and-swap, so the extra tasks find every row already claimed and
-    # exit as "skipped". The cost is amplified task volume and log noise, not
-    # duplicate dialling. Do not "fix" it by adding a lock unless you also
-    # accept that a lost lock stalls the queue.
+    # Extra replicas no longer send duplicate tasks: the pending -> queued
+    # compare-and-swap lets only one beat enqueue each row. They still double
+    # the dispatcher's reads. Do not "fix" that by adding a lock unless you
+    # also accept that a lost lock stalls the queue.
     singleton: true
     max_replicas: 1
     schedules:
