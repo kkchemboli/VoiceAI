@@ -127,3 +127,34 @@ def test_sip_failure_is_dial_failed(lk_env):
     with mock.patch.object(vobiz_outbound.api, "LiveKitAPI", return_value=lk), pytest.raises(DialFailedError) as info:
         asyncio.run(vobiz_outbound.make_outbound_call("9999999999"))
     assert info.value.status == "busy"
+
+
+def test_dial_request_carries_time_limits(lk_env):
+    lk = lkapi_mock()
+    with mock.patch.object(vobiz_outbound.api, "LiveKitAPI", return_value=lk):
+        asyncio.run(vobiz_outbound.make_outbound_call("9999999999"))
+    request = lk.sip.create_sip_participant.call_args.args[0]
+    assert request.ringing_timeout.seconds == worker.settings.outbound_ringing_timeout_seconds
+    assert request.max_call_duration.seconds == worker.settings.outbound_max_call_seconds
+
+
+def test_dial_task_has_own_queue_and_time_limit():
+    assert worker.app.amqp.router.route({}, "services.celery_worker.process_outbound_call")["queue"].name == "dial"
+    assert worker.app.amqp.router.route({}, "services.celery_worker.dispatch_pending_calls")["queue"].name == "celery"
+    assert worker.process_outbound_call.time_limit > worker.process_outbound_call.soft_time_limit
+    assert worker.STUCK_CALL_AGE_SECONDS > worker.settings.outbound_ringing_timeout_seconds + worker.settings.outbound_max_call_seconds
+
+
+def test_agent_hangs_up_at_max_call_duration(monkeypatch):
+    from core import autocut
+
+    # Swap the module references, not asyncio/time themselves, which the event loop also uses.
+    clock = iter([0, 1000])
+    monkeypatch.setattr(autocut, "time", mock.Mock(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(autocut, "asyncio", mock.Mock(sleep=mock.AsyncMock()))
+    hang_up = mock.AsyncMock(side_effect=lambda ctx, s, flag, reason: flag.__setitem__(0, True))
+    monkeypatch.setattr(autocut, "hang_up_call", hang_up)
+    ctx = mock.Mock()
+    ctx.room.isconnected.side_effect = [True, False]
+    asyncio.run(autocut.autocut_monitor(ctx, None, [0], [False], [False], [False], max_call_seconds=600))
+    assert hang_up.call_args.args[3] == "maximum call duration reached"

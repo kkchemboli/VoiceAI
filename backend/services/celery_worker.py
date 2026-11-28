@@ -50,6 +50,8 @@ app.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
+    # Dial tasks block while the phone rings; keep them off the queue that runs import and dispatch.
+    task_routes={"services.celery_worker.process_outbound_call": {"queue": "dial"}},
 )
 
 app.conf.beat_schedule = {
@@ -238,6 +240,9 @@ def utc_now() -> str:
     retry_backoff=True,
     retry_backoff_max=300,
     max_retries=3,
+    # The task only lives until the call is answered, so ringing time plus API slack bounds it.
+    soft_time_limit=settings.outbound_ringing_timeout_seconds + 60,
+    time_limit=settings.outbound_ringing_timeout_seconds + 90,
 )
 def process_outbound_call(self, call_id: str):
     """Claim one outbound call and dial it. Retries only when the number was never dialled."""
