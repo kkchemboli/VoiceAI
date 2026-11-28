@@ -14,15 +14,46 @@ logger = logging.getLogger("outbound-call")
 load_dotenv()
 
 
-async def make_outbound_call(destination_number, recipient_name="Student", target_course="our technical programs", wait_for_completion=False, call_id=None):
+# SIP final response code -> outbound_calls.status. Anything unlisted is "failed".
+SIP_STATUS_MAP = {
+    "486": "busy", "600": "busy",
+    "408": "no_answer", "480": "no_answer", "487": "no_answer",
+    "603": "declined",
+    "404": "invalid_number", "484": "invalid_number", "604": "invalid_number",
+}
+
+
+class NotDialedError(Exception):
+    """Failed before the SIP dial request was sent, so the number never rang. Safe to retry."""
+
+
+class DialFailedError(Exception):
+    """The dial request was sent and the call did not connect. Never retry: the phone may have rung."""
+
+    def __init__(self, status: str, sip_status: str | None, message: str):
+        super().__init__(message)
+        self.status = status
+        self.sip_status = sip_status
+
+
+def dial_failure(error: Exception) -> DialFailedError:
+    sip_status = None
+    if isinstance(error, api.TwirpError):
+        sip_status = error.metadata.get("sip_status_code")
+    return DialFailedError(SIP_STATUS_MAP.get(sip_status or "", "failed"), sip_status, str(error))
+
+
+async def make_outbound_call(destination_number, recipient_name="Student", target_course="our technical programs", call_id=None):
     """
-    Initiates an outbound SIP call via LiveKit and Vobiz.
+    Dial via LiveKit SIP and return once the callee answers.
+
+    Raises NotDialedError when nothing was sent to the carrier, DialFailedError when
+    the call was dialled but not answered. The agent records how the call ends.
     """
     url = os.getenv("LIVEKIT_URL")
     api_key = os.getenv("LIVEKIT_API_KEY")
     api_secret = os.getenv("LIVEKIT_API_SECRET")
     trunk_id = os.getenv("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
-    room_name = os.getenv("LIVEKIT_SIP_ROOM", "outbound-call-room")
 
     if not all([url, api_key, api_secret, trunk_id]):
         raise RuntimeError(
@@ -62,48 +93,37 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     metadata = json.dumps(metadata_obj)
 
     try:
-        logger.info("Dispatching outbound agent")
-        dispatch = await lkapi.agent_dispatch.create_dispatch(
-            api.CreateAgentDispatchRequest(
-                agent_name="outbound_caller",
-                room=room_name,
-                metadata=metadata
+        try:
+            logger.info("Dispatching outbound agent")
+            dispatch = await lkapi.agent_dispatch.create_dispatch(
+                api.CreateAgentDispatchRequest(
+                    agent_name="outbound_caller",
+                    room=room_name,
+                    metadata=metadata
+                )
             )
-        )
-        logger.info("Agent dispatched successfully", extra={"dispatch_id": dispatch.id})
+            logger.info("Agent dispatched successfully", extra={"dispatch_id": dispatch.id})
+        except Exception as error:
+            raise NotDialedError(str(error)) from error
 
         logger.info("Initiating SIP call", extra={"room_name": room_name})
-        participant = await lkapi.sip.create_sip_participant(
-            api.CreateSIPParticipantRequest(
-                room_name=room_name,
-                sip_trunk_id=trunk_id,
-                sip_call_to=destination_number,
-                participant_identity=f"sip_{destination_number.replace('+', '')}_{uuid.uuid4().hex[:4]}",
-                participant_name=recipient_name
+        try:
+            participant = await lkapi.sip.create_sip_participant(
+                api.CreateSIPParticipantRequest(
+                    room_name=room_name,
+                    sip_trunk_id=trunk_id,
+                    sip_call_to=destination_number,
+                    participant_identity=f"sip_{destination_number.replace('+', '')}_{uuid.uuid4().hex[:4]}",
+                    participant_name=recipient_name,
+                    wait_until_answered=True,
+                )
             )
-        )
-        logger.info("Call initiated", extra={"sip_call_id": participant.sip_call_id})
-
-        if wait_for_completion:
-            logger.info("Monitoring call until hang-up", extra={"room_name": room_name})
-            await asyncio.sleep(5)
-            
-            while True:
-                participants = await lkapi.room.list_participants(api.ListParticipantsRequest(room=room_name))
-                if not participants.participants:
-                    logger.info("Call ended because room is empty", extra={"room_name": room_name})
-                    break
-                
-                active_humans = [p for p in participants.participants if p.identity.startswith("sip_")]
-                if not active_humans:
-                    logger.info("Participant hung up", extra={"room_name": room_name})
-                    break
-                    
-                await asyncio.sleep(5)
-
-    except Exception as e:
-        import traceback
-        logger.exception("Error initiating outbound call")
+        except Exception as error:
+            raise dial_failure(error) from error
+        logger.info("Call answered", extra={"sip_call_id": participant.sip_call_id})
+        return participant
+    except Exception:
+        logger.exception("Outbound call did not connect")
         raise
     finally:
         await lkapi.aclose()
