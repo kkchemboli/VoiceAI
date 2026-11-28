@@ -68,12 +68,10 @@ Runtime boundaries, contracts, and configuration ownership are documented in
 ├── frontend/                   # React + Vite admin panel
 ├── docs/                       # Design notes (not part of implementation)
 ├── grafana/                    # Dashboards + provisioning
-├── Dockerfile                  # Legacy all-in-one image (rollback path)
 ├── Dockerfile.backend          # Split multi-target backend image (api / voice-agent / celery-worker / celery-beat)
 ├── Dockerfile.frontend         # Independent frontend image
 ├── docker-compose.yml          # Full service stack
 ├── docker-compose.redis.yml    # Redis-only stack
-├── supervisord.conf            # Legacy all-in-one process manager
 ├── SERVICE_CONTRACTS.yaml      # Service-level contracts
 └── otel-collector-config.yaml  # OTLP -> Prometheus / Loki / Langfuse
 ```
@@ -166,9 +164,6 @@ docker build -f Dockerfile.backend --target voice-agent -t expert-inst-voice-age
 docker build -f Dockerfile.backend --target celery-worker -t expert-inst-celery-worker .
 docker build -f Dockerfile.backend --target celery-beat -t expert-inst-celery-beat .
 ```
-
-The legacy all-in-one image (`Dockerfile` + `supervisord.conf`) is kept available for rollback
-until the service migration is complete.
 
 ## Outbound Campaign Flow
 
