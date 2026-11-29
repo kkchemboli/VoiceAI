@@ -2,7 +2,7 @@
 
 This document defines the runtime boundaries between the containers. It matches
 [`docker-compose.yml`](../docker-compose.yml), which is the deployed
-arrangement: `api`, `voice-agent`, `celery-worker`, `celery-beat`, `redis`, and
+arrangement: `api`, `voice-agent`, `celery-worker`, `celery-dialer`, `redis`, and
 `frontend` each run as their own service, alongside the observability stack.
 
 ## Service map
@@ -12,7 +12,7 @@ arrangement: `api`, `voice-agent`, `celery-worker`, `celery-beat`, `redis`, and
 | `api` | Uvicorn/FastAPI | HTTP API, booking/configuration endpoints, request validation, durable record creation | Frontend and approved external clients | Scale horizontally |
 | `voice-agent` | LiveKit agent worker | LiveKit sessions, conversation orchestration, OpenAI `gpt-4.1-mini`, call lifecycle | LiveKit Cloud and private application services | Scale by replicas; per-replica capacity is CPU-admission controlled, see below |
 | `celery-worker` | Celery worker | Asynchronous jobs, including queued outbound-call processing | Redis and private application services | Scale by queue depth |
-| `celery-beat` | Celery beat | Periodic task scheduling | Redis | Exactly one active scheduler |
+| `celery-dialer` | Celery worker on the `dial` queue | Outbound dial tasks only; there is no scheduler, dispatch is event-driven | Redis, LiveKit, Supabase | Scale by dial queue depth |
 | `redis` | Redis server | Celery broker, RAG index cache and build lock, runtime-editable config | Private application network only | Managed/single service initially |
 | `frontend` | Nginx/static server | Serve compiled frontend assets and route browser requests to the API | Public users | Scale independently or use static hosting |
 
@@ -23,7 +23,7 @@ arrangement: `api`, `voice-agent`, `celery-worker`, `celery-beat`, `redis`, and
 - Owns HTTP request/response handling and API validation.
 - Owns creation and updates of durable booking and outbound-call records through Supabase.
 - Publishes asynchronous work to Celery instead of running long-lived outbound calls in API background tasks.
-- Does not start LiveKit workers, Celery workers, Celery beat, or Redis.
+- Does not start LiveKit workers, Celery workers, or Redis.
 - Listens on port `8000` inside the private service network.
 - Provides liveness and readiness endpoints.
 - Is the only writer of knowledge content. The local-file upload and delete
@@ -168,18 +168,6 @@ serialisation failure). Worth noting because the field is read as a human-readab
 reason and this is machine noise, but it is a single historical row and nothing
 currently writes errors in that shape.
 
-### `celery-beat`
-
-- Owns only periodic schedule dispatch.
-- Uses the same Celery application configuration as the worker.
-- Must run as a singleton unless a distributed scheduler is introduced. Extra
-  replicas are wasteful rather than corrupting: claiming an outbound call is a
-  single atomic `update ... where id = ? and status = 'pending'` set, so a second
-  scheduler finds the row already `calling` and skips it. That compare-and-swap
-  is what makes the singleton rule safe to relax, and it is why no separate
-  "dispatched" marker exists.
-- Does not execute long-running application work itself.
-
 ### `redis`
 
 - Provides the Celery broker, plus cache, lock, and configuration state that is
@@ -236,7 +224,7 @@ Public users -> frontend/edge -> api
 api -> Supabase, Cal.com, Redis
 voice-agent -> LiveKit, OpenAI, Supabase, Cal.com, Redis
 celery-worker -> Redis, Supabase, LiveKit-related services
-celery-beat -> Redis
+celery-dialer -> Redis, Supabase, LiveKit
 ```
 
 Only the frontend/edge and explicitly approved API routes should be public. Redis, Celery, and the voice-agent process remain private.
@@ -246,7 +234,7 @@ Only the frontend/edge and explicitly approved API routes should be public. Redi
 | Configuration | Owning service(s) |
 | --- | --- |
 | `SUPABASE_URL`, `SUPABASE_KEY` | API, voice-agent, celery-worker as required |
-| `REDIS_URL` | API publisher, voice-agent, celery-worker, celery-beat |
+| `REDIS_URL` | API publisher, voice-agent (dispatch wake-ups), celery-worker, celery-dialer |
 | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | voice-agent and call-control integrations |
 | `OPENAI_API_KEY`, `OPENAI_LLM_MODEL` | voice-agent |
 | `VOICE_NUM_IDLE_PROCESSES`, `VOICE_LOAD_THRESHOLD` | voice-agent |
@@ -308,7 +296,7 @@ backend-base
   +--> celery
 ```
 
-The targets intentionally do not install or run Supervisor, Redis, or the frontend. `celery-beat` uses the `celery` target with a scheduler command override in the orchestrator.
+The targets intentionally do not install or run Supervisor, Redis, or the frontend.
 
 The older single-stage [`Dockerfile`](../Dockerfile) is still in the tree but no
 service in `docker-compose.yml` references it -- every backend service builds

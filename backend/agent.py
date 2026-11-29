@@ -55,6 +55,7 @@ from services import (
     send_wabridge_whatsapp,
     generate_call_summary,
 )
+from services.dispatch_signal import request_dispatch
 from tools import create_calendar_tools
 from utils import _normalize_phone_e164
 
@@ -158,6 +159,24 @@ async def entrypoint(ctx: JobContext):
             await asyncio.to_thread(otel_tracer_provider.force_flush, 10_000)
 
     ctx.add_shutdown_callback(flush_trace)
+
+    participant_identity = None
+
+    async def finish_job() -> None:
+        """Every job, however it ends: record the result, then wake the dispatcher.
+
+        One callback, in this order, because LiveKit runs shutdown callbacks concurrently:
+        a dispatch that ran before the write would still count this line as busy.
+        """
+        # Only a call someone actually answered has a result for the agent to write.
+        if job_meta.get("callId") and participant_identity:
+            try:
+                await record_outbound_call_result(str(job_meta["callId"]))
+            except Exception as e:
+                logger.error(f"Could not record outbound call result: {e}")
+        await asyncio.to_thread(request_dispatch)  # this agent slot is free for the next lead
+
+    ctx.add_shutdown_callback(finish_job)
 
     metrics.increment("voice_calls_started_total")
 
@@ -400,7 +419,6 @@ async def entrypoint(ctx: JobContext):
             logger.info(f"Successfully SUBSCRIBED to audio track from {participant.identity}")
 
     logger.debug("Waiting for user to answer")
-    participant_identity = None
     try:
         participant = await asyncio.wait_for(
             ctx.wait_for_participant(), timeout=settings.outbound_ringing_timeout_seconds + 10
@@ -462,12 +480,6 @@ async def entrypoint(ctx: JobContext):
         summary_sent[0] = True
 
     async def safe_shutdown():
-        # Only a call someone actually answered has a result for the agent to write.
-        if job_meta.get("callId") and participant_identity:
-            try:
-                await record_outbound_call_result(str(job_meta["callId"]))
-            except Exception as e:
-                logger.error(f"Could not record outbound call result: {e}")
         try:
             await send_summary()
         except Exception as e:
@@ -539,6 +551,8 @@ if __name__ == "__main__":
     )
     metrics.increment("voice_agent_starts_total")
     start_health_server(port=int(os.getenv("HEALTH_PORT", "9011")))
+    # Leads held while no agent was running (deploy, crash) go out once this worker is up.
+    request_dispatch()
 
     cli.run_app(
         WorkerOptions(

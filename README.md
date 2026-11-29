@@ -27,9 +27,8 @@ OpenTelemetry observability stack.
 | --- | --- | --- |
 | `api` | Uvicorn/FastAPI | HTTP control plane: call queueing, configuration, knowledge base, call logs, calendar, health endpoints |
 | `voice-agent` | LiveKit worker (`agent.py`) | LiveKit voice sessions, conversation orchestration, STT/TTS, booking & transfer tools, RAG |
-| `celery-worker` | Celery worker | Asynchronous work: campaign lead import and the periodic dispatch |
+| `celery-worker` | Celery worker | Asynchronous work: campaign lead import and the event-driven dispatch |
 | `celery-dialer` | Celery worker on the `dial` queue | Outbound call execution (via LiveKit SIP); waits only until the call is answered |
-| `celery-beat` | Celery beat | Periodic dispatcher that enqueues pending calls inside the calling window |
 | `redis` | Redis 7 | Celery broker, short-lived coordination state, distributed bulk-import lock |
 | `frontend` | Nginx + static build | React/Vite admin panel; proxies `/api` to the `api` service |
 | `otel-collector` | OpenTelemetry collector | Receives OTLP, fans out to Prometheus, Loki, and Langfuse traces |
@@ -68,7 +67,7 @@ Runtime boundaries, contracts, and configuration ownership are documented in
 ├── frontend/                   # React + Vite admin panel
 ├── docs/                       # Design notes (not part of implementation)
 ├── grafana/                    # Dashboards + provisioning
-├── Dockerfile.backend          # Split multi-target backend image (api / voice-agent / celery-worker / celery-beat)
+├── Dockerfile.backend          # Split multi-target backend image (api / voice-agent / celery-worker)
 ├── Dockerfile.frontend         # Independent frontend image
 ├── docker-compose.yml          # Full service stack
 ├── docker-compose.redis.yml    # Redis-only stack
@@ -125,10 +124,9 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 # Voice agent (connects to your LiveKit Cloud room)
 python agent.py dev
 
-# Celery worker + beat (for outbound campaign queue)
+# Celery workers (for outbound campaign queue)
 celery -A services.celery_worker.app worker --loglevel=info
 celery -A services.celery_worker.app worker -Q dial --loglevel=info
-celery -A services.celery_worker.app beat --loglevel=info
 ```
 
 ### Frontend
@@ -162,7 +160,6 @@ The backend image (`Dockerfile.backend`) exposes multiple runtime targets:
 docker build -f Dockerfile.backend --target api -t expert-inst-api .
 docker build -f Dockerfile.backend --target voice-agent -t expert-inst-voice-agent .
 docker build -f Dockerfile.backend --target celery-worker -t expert-inst-celery-worker .
-docker build -f Dockerfile.backend --target celery-beat -t expert-inst-celery-beat .
 ```
 
 ## Outbound Campaign Flow
@@ -171,19 +168,24 @@ docker build -f Dockerfile.backend --target celery-beat -t expert-inst-celery-be
 2. Click **Start Massive Sequential Dialing** → the API enqueues `import_campaign_leads`.
 3. A distributed Redis lock prevents concurrent imports; each valid row whose number is not
    already in the queue is inserted into Supabase as a `pending` call.
-4. `celery-beat` runs every minute and, **only between 08:00–20:00 IST**, moves up to
-   rows to `queued` and sends one dial task for each, never more calls queued, ringing or live
-   than `MAX_CONCURRENT_CALLS` (your SIP plan's channel limit, default 3). It is the only
-   producer of dial tasks. A task not started within 10 minutes is dropped and its row becomes
-   `expired`, then is dispatched again.
+4. The dispatcher (`dispatch_pending_calls`) runs on events, not on a clock: when leads are
+   added, when a dial ends without an answer, when a voice-agent job ends, and when a voice
+   agent starts. **Only between 08:00–20:00 IST** (outside it, it books one run for 08:00), it
+   moves rows to `queued` and sends one dial task for each, never more calls queued, ringing or
+   live than `MAX_CONCURRENT_CALLS` (your SIP plan's channel limit, default 3). A Redis lock lets
+   one run count and claim lines at a time. It is the only producer of dial tasks. Two one-shot
+   follow-ups cover what no event reports: a task not started within 2 minutes is dropped, and
+   about 3 minutes after queueing a dispatch marks its row `expired` and dials it again; about
+   11 minutes after an answer a dispatch frees the line if the agent died mid-call.
 5. `process_outbound_call` claims the record (queued → calling), waits for a voice agent to join
    the room (if none is free within 15 s the row goes back to `pending` and the number never
    rings), dials via LiveKit SIP + Vobiz
    and waits until the call is answered (`answered`) or fails (`busy`, `no_answer`, `declined`,
    `invalid_number`, `failed`). It is retried only if the dial request was never sent.
-6. The `voice-agent` runs the conversation and marks the record `success` when it ends.
+6. The `voice-agent` runs the conversation, marks the record `success` when it ends, then wakes
+   the dispatcher so the freed line takes the next lead.
 
-Calls can also be added manually (`/api/outbound/call`) or in batches (`/api/outbound/batch`); the dispatcher dials them on its next beat.
+Calls can also be added manually (`/api/outbound/call`) or in batches (`/api/outbound/batch`); the API wakes the dispatcher, which dials them as soon as a line is free.
 
 ## Telephony Integration
 

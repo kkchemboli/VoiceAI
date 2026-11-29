@@ -167,27 +167,6 @@ services:
       retries: 3
       start_period: 10s
 
-  celery-beat:
-    build:
-      context: .
-      dockerfile: Dockerfile.backend
-      target: celery-beat
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    environment:
-      REDIS_URL: redis://redis:6379/0
-      SUPABASE_URL: ${SUPABASE_URL:-}
-      SUPABASE_KEY: ${SUPABASE_KEY:-}
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
-    depends_on:
-      redis:
-        condition: service_healthy
-    networks:
-      - backend
-
   redis:
     image: redis:7-alpine
     restart: unless-stopped

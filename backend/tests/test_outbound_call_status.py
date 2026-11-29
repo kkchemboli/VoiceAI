@@ -23,7 +23,7 @@ def run(dialer):
         return worker.process_outbound_call.apply(args=["1"])
 
 
-def test_answered_call_is_recorded(db):
+def test_answered_call_is_recorded(db, wakes):
     async def answered(*_, **__):
         return None
 
@@ -31,9 +31,11 @@ def test_answered_call_is_recorded(db):
     row = db.rows[0]
     assert row["status"] == "answered" and row["sip_status"] == "200"
     assert row["dialed_at"] and row["answered_at"]
+    # The line stays busy now; one follow-up frees it if the agent dies before its end event.
+    assert wakes == [{"kwargs": {"follow_up": "answered", "call_id": "1"}, "countdown": worker.settings.outbound_max_call_seconds + 65}]
 
 
-def test_busy_is_recorded_and_not_retried(db):
+def test_busy_is_recorded_and_not_retried(db, wakes):
     calls = []
 
     async def busy(*_, **__):
@@ -42,6 +44,7 @@ def test_busy_is_recorded_and_not_retried(db):
 
     assert run(busy).result["status"] == "busy"
     assert len(calls) == 1
+    assert wakes == [{}]  # the line is free again: dispatch now
     assert db.rows[0]["status"] == "busy" and db.rows[0]["sip_status"] == "486"
 
 
@@ -151,7 +154,7 @@ def test_dial_waits_until_agent_joins(lk_env, instant_wait):
     lk.sip.create_sip_participant.assert_awaited_once()
 
 
-def test_no_agent_returns_row_to_pending_without_using_a_retry(db):
+def test_no_agent_returns_row_to_pending_without_using_a_retry(db, wakes):
     calls = []
 
     async def full(*_, **__):
@@ -161,6 +164,7 @@ def test_no_agent_returns_row_to_pending_without_using_a_retry(db):
     assert run(full).result["status"] == "no_agent"
     assert len(calls) == 1
     assert db.rows[0]["status"] == "pending" and db.rows[0]["dialed_at"] is None
+    assert wakes == []  # the agent's job-ended event dispatches it once a slot is free
 
 
 def test_sip_failure_is_dial_failed(lk_env):
@@ -200,3 +204,14 @@ def test_agent_hangs_up_at_max_call_duration(monkeypatch):
     ctx.room.isconnected.side_effect = [True, False]
     asyncio.run(autocut.autocut_monitor(ctx, None, [0], [False], [False], [False], max_call_seconds=600))
     assert hang_up.call_args.args[3] == "maximum call duration reached"
+
+
+def test_network_error_while_waiting_for_agent_is_retryable(lk_env, instant_wait):
+    import aiohttp
+
+    lk = lkapi_mock()
+    lk.room.list_participants.side_effect = aiohttp.ClientConnectionError("connection reset")
+    with mock.patch.object(vobiz_outbound.api, "LiveKitAPI", return_value=lk), pytest.raises(NotDialedError) as info:
+        asyncio.run(vobiz_outbound.make_outbound_call("9999999999"))
+    assert not isinstance(info.value, vobiz_outbound.NoAgentAvailableError)
+    lk.sip.create_sip_participant.assert_not_called()

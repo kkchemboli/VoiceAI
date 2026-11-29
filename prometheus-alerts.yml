@@ -73,26 +73,34 @@ groups:
           summary: "Voice call error rate above 10%"
           description: "{{ $value | humanizePercentage }} of outbound calls errored in the last 5 min. Inspect the persisted call record and correlated Loki logs."
 
-      # 6. Pending (backlog) calls stuck — the dispatcher's real gauge (voice_calls_pending_total).
-      #    A backlog here == calls not being claimed because the worker crashed.
+      # 6. Pending calls not moving. With a 3-line SIP limit a long backlog is normal,
+      #    so size is not the signal; a backlog that has not changed for 30 min during
+      #    calling hours is. Dispatch runs only on events, so this is also what catches a
+      #    lost wake-up. hour() is UTC: 03:00-14:00 UTC sits inside 08:00-20:00 IST.
       - alert: VoiceCallsBacklogHigh
-        expr: voice_calls_pending_total > 20
+        expr: |
+          voice_calls_pending_total > 0
+          and on() changes(voice_calls_pending_total[30m]) == 0
+          and on() (hour() >= 3 and hour() < 14)
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "Outbound call backlog above 20"
-          description: "{{ $value }} calls are stuck pending — the celery worker likely crashed. Inspect Celery worker logs and the persisted call records."
+          summary: "Outbound call backlog not moving"
+          description: "{{ $value }} calls pending and the count has not changed for 30 min in calling hours: the dispatcher is not being woken or the worker is down. Check celery-worker logs, then send one dispatch (POST a call or restart the voice agent)."
 
       # 7. Calls stuck mid-dial. A row in "calling" whose worker died is invisible
       #    to every other signal: it is not pending, so the backlog gauge is blind
       #    to it, and no task is running, so no error counter moves. These gauges
-      #    come from the dispatcher querying status="calling" each beat.
+      #    come from the dispatcher querying status="calling" on each run. Runs are
+      #    event-driven, so the age is computed live from the start-time gauge.
       #    Age is created_at-based, so it is an UPPER BOUND on calling age.
       #    Do NOT auto-recover these: resetting to "pending" re-dials a number that
       #    may already have connected and transferred.
       - alert: VoiceCallsStuckInFlight
-        expr: voice_calls_inflight_oldest_seconds > 900
+        expr: |
+          voice_calls_inflight_total > 0
+          and on() (time() - voice_calls_inflight_oldest_started_epoch) > 900
         for: 5m
         labels:
           severity: critical
@@ -112,4 +120,4 @@ groups:
           severity: warning
         annotations:
           summary: "In-flight gauge is stale"
-          description: "voice_calls_inflight_total was non-zero but has not been reported for 15m, so the dispatcher or its beat schedule has stopped. The 'no stuck calls' state is untrustworthy until it reports again."
+          description: "voice_calls_inflight_total was non-zero but has not been reported for 15m, so the dispatcher has stopped running. The 'no stuck calls' state is untrustworthy until it reports again."

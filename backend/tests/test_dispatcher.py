@@ -110,3 +110,67 @@ def test_import_skips_numbers_already_queued_and_sheet_duplicates(monkeypatch):
     monkeypatch.setattr(bulk_dialer, "fetch_sheet_data", mock.AsyncMock(return_value=csv))
     assert len(asyncio.run(bulk_dialer.run_bulk_dialer())) == 1
     assert [r["phone_number"] for r in fake.rows] == ["919999999999", "918888888888"]
+
+
+def test_dispatch_runs_inside_the_lock(db, sent, monkeypatch):
+    events = []
+    monkeypatch.setattr(worker, "wait_for_lock", lambda *a, **kw: events.append("lock") or "t")
+    monkeypatch.setattr(worker, "release_lock", lambda *a, **kw: events.append("release"))
+    monkeypatch.setattr(worker.process_outbound_call, "apply_async", lambda **kw: events.append("claim") or mock.Mock(id="t"))
+    rows(db, 2)
+    worker.dispatch_pending_calls.apply()
+    assert events == ["lock", "claim", "claim", "release"]
+
+
+def test_lock_not_free_retries_and_claims_nothing(db, sent, monkeypatch):
+    tries = []
+    monkeypatch.setattr(worker, "wait_for_lock", lambda *a, **kw: tries.append(1))
+    rows(db, 2)
+    assert worker.dispatch_pending_calls.apply().failed()
+    assert len(tries) == 13  # first run + 12 retries; the event is retried, not dropped
+    assert sent == [] and {r["status"] for r in db.rows} == {"pending"}
+
+
+def test_each_queued_row_books_an_expiry_follow_up(db, sent, wakes):
+    rows(db, 2)
+    worker.dispatch_pending_calls.apply()
+    assert wakes == [{"kwargs": {"follow_up": "expiry"}, "countdown": worker.DIAL_TASK_EXPIRES_SECONDS + 65}] * 2
+
+
+def test_expiry_follow_up_does_nothing_when_no_task_was_lost(db, sent):
+    # The no-agent case: rows are back in pending, nothing expired. Redialling here was a retry loop.
+    rows(db, 2)
+    assert worker.dispatch_pending_calls.apply(kwargs={"follow_up": "expiry"}).result == {"dispatched": 0}
+    assert sent == []
+
+
+def test_expiry_follow_up_redials_a_lost_task(db, sent):
+    db.rows.append({"id": "lost", "status": "queued", "queued_at": ago(worker.DIAL_TASK_EXPIRES_SECONDS + 120)})
+    assert worker.dispatch_pending_calls.apply(kwargs={"follow_up": "expiry"}).result == {"dispatched": 1}
+    assert [kw["args"][0] for kw in sent] == ["lost"]
+
+
+@pytest.mark.parametrize("status,expected", [("success", 0), ("answered", 1)])
+def test_answered_follow_up_dispatches_only_if_the_agent_never_reported(db, sent, status, expected):
+    s = worker.settings
+    db.rows.append({"id": "c", "status": status, "answered_at": ago(s.outbound_max_call_seconds + 70)})
+    rows(db, 1)
+    result = worker.dispatch_pending_calls.apply(kwargs={"follow_up": "answered", "call_id": "c"}).result
+    assert result == {"dispatched": expected}
+
+
+def test_outside_window_books_one_dispatch_for_8am_ist(db, sent, wakes, monkeypatch):
+    monkeypatch.setattr(worker, "in_calling_window", lambda: False)
+    rows(db, 1)
+    worker.dispatch_pending_calls.apply()
+    worker.dispatch_pending_calls.apply()  # a second event outside the window books nothing more
+    assert sent == [] and len(wakes) == 1
+    eta = wakes[0]["eta"].astimezone(worker.IST)
+    assert (eta.hour, eta.minute) == (8, 0) and eta > datetime.datetime.now(worker.IST)
+
+
+def test_import_wakes_the_dispatcher(monkeypatch, wakes):
+    monkeypatch.setattr(worker, "acquire_lock", lambda *a: "t")
+    monkeypatch.setattr(worker, "run_bulk_dialer", mock.AsyncMock(return_value=["1", "2"]))
+    assert worker.import_campaign_leads.apply().result == {"imported": 2}
+    assert len(wakes) == 1
