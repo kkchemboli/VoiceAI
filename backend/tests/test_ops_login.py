@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 
 @pytest.fixture
 def login(monkeypatch):
-    monkeypatch.setenv("ALERTMANAGER_USER", "ops")
-    monkeypatch.setenv("ALERTMANAGER_PASSWORD", "correct horse")
+    monkeypatch.setenv("APP_USER", "ops")
+    monkeypatch.setenv("APP_PASSWORD", "correct horse")
     import ops_login
 
     module = importlib.reload(ops_login)

@@ -1,8 +1,9 @@
-"""Login page for internal ops tools (Alertmanager).
+"""One sign-in for the whole app: the dashboard (frontend nginx, :8080) and Alertmanager
+(alertmanager-auth, :9093).
 
-nginx (alertmanager-auth) calls GET /auth on every request through `auth_request`: 204 lets
-the request through, 401 sends the browser to /login. Credentials come from
-ALERTMANAGER_USER / ALERTMANAGER_PASSWORD.
+Both nginx servers call GET /auth on every request through `auth_request`: 204 lets the
+request through, 401 sends the browser to /login. Credentials come from APP_USER /
+APP_PASSWORD. Browsers share cookies across ports on one host, so one sign-in covers both.
 """
 import asyncio
 import hashlib
@@ -15,8 +16,8 @@ import time
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-USER = os.environ["ALERTMANAGER_USER"].encode()
-PASSWORD = os.environ["ALERTMANAGER_PASSWORD"].encode()
+USER = os.environ["APP_USER"].encode()
+PASSWORD = os.environ["APP_PASSWORD"].encode()
 # Random per process: a restart logs everyone out, and there is no extra secret to manage.
 KEY = secrets.token_bytes(32)
 COOKIE = "ops_session"
@@ -46,7 +47,7 @@ def _page(next_url: str, error: str = "") -> str:
     alert = f'<p class="err">{html.escape(error)}</p>' if error else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sign in · Alertmanager</title>
+<title>Sign in · Expert Institute Agent</title>
 <style>
   body {{ margin:0; min-height:100vh; display:grid; place-items:center; background:#f4f5f7;
          font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:#1d2129; }}
@@ -61,7 +62,7 @@ def _page(next_url: str, error: str = "") -> str:
   .err {{ color:#b3261e; font-size:14px; margin:12px 0 0; }}
 </style></head>
 <body><form method="post" action="/login">
-  <h1>Sign in to Alertmanager</h1>
+  <h1>Sign in to Expert Institute Agent</h1>
   <input type="hidden" name="next" value="{html.escape(next_url)}">
   <label for="u">Username</label><input id="u" name="username" autocomplete="username" required autofocus>
   <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
