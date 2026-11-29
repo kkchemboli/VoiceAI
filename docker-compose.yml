@@ -216,6 +216,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
+      ops-login:
+        condition: service_healthy  # else the first requests after a deploy fail
     networks:
       - backend
     healthcheck:
@@ -260,8 +262,62 @@ services:
     volumes:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager-data:/data
+    # Not published: it has no login of its own. Reach it through alertmanager-auth.
+    networks:
+      - backend
+
+  # Login page in front of Alertmanager. Without it, anyone who could reach port 9093 could
+  # silence every alert or post fake ones (which the relay sends to WhatsApp).
+  alertmanager-auth:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # The nginx entrypoint starts as root and switches to the nginx user, like redis.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    volumes:
+      - ./alertmanager-auth/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    # Local-only: reach it from your laptop with an SSH tunnel (see README).
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
+    depends_on:
+      alertmanager:
+        condition: service_started
+      ops-login:
+        condition: service_healthy
+    networks:
+      - backend
+
+  # One sign-in for the whole app: serves the form and answers the frontend's and
+  # alertmanager-auth's "is this browser signed in?" check.
+  ops-login:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      target: api
+    command: ["uvicorn", "ops_login:app", "--host", "0.0.0.0", "--port", "8080"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      # Fail closed: compose refuses to start without them, so there is never an empty login.
+      APP_USER: ${APP_USER:?APP_USER must be set}
+      APP_PASSWORD: ${APP_PASSWORD:?APP_PASSWORD must be set}
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/login', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     networks:
       - backend
 
@@ -304,8 +360,9 @@ services:
         condition: service_healthy
       loki:
         condition: service_started
+    # Local-only: reach it from your laptop with an SSH tunnel (see README).
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     networks:
       - backend
     healthcheck:

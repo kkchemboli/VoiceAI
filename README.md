@@ -100,6 +100,7 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `GOOGLE_SHEET_URL` | Campaign lead sheet (runtime-configurable from the admin panel) |
 | `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary / monitoring alerts |
 | `ZIPER_ACCESS_TOKEN` / `ZIPER_INSTANCE_ID` | Ziper.io WhatsApp: admin call summaries and monitoring alerts |
+| `APP_USER` / `APP_PASSWORD` | The one sign-in for the dashboard (8080) and Alertmanager (9093); required, compose will not start without them |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Call summary reports |
 | `REDIS_URL` | Celery broker, RAG index cache and build lock, runtime config store (default `redis://localhost:6379/0`) |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API |
@@ -211,6 +212,26 @@ overwrite each other's series; `celery-dialer` reports as its own service. Loki 
 7 days. Every Prometheus alert goes through Alertmanager to the API's internal relay
 (`POST /internal/alerts`, not reachable through the frontend), which sends it to
 `DEFAULT_TRANSFER_NUMBER` over Ziper; a failed send returns 502 so Alertmanager retries.
+
+### Sign-in and access
+
+The whole app is behind one sign-in page (`backend/ops_login.py`, the `ops-login` service).
+The frontend's nginx checks every request with it, so the dashboard and every `/api/` call
+need a session; only `/health`, `/login` and `/logout` are open. A session lasts 12 hours, is
+signed with a key generated at start (a restart signs everyone out), and **Log out** in the
+sidebar ends it. Browsers share cookies across ports, so the same sign-in covers Alertmanager.
+
+Alertmanager (`127.0.0.1:9093`, through the same sign-in) and Grafana (`127.0.0.1:3000`, its own
+login) listen on the VM only. Reach them from your laptop through SSH, which also encrypts
+the traffic:
+
+```bash
+ssh -N -L 9093:127.0.0.1:9093 -L 3000:127.0.0.1:3000 your-user@your-vm-ip
+```
+
+then open `http://localhost:9093` or `http://localhost:3000`. The dashboard on 8080 stays public:
+put it behind HTTPS (for example a Cloudflare Tunnel), or the password and session cookie cross
+the network in plain text.
 
 ## API Overview
 

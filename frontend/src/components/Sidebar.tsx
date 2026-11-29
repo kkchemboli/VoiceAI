@@ -4,7 +4,8 @@ import {
   Calendar,
   Mic2,
   BookOpen,
-  PhoneCall
+  PhoneCall,
+  LogOut
 } from 'lucide-react';
 import './Sidebar.css';
 
@@ -71,6 +72,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentView, setCurrentView })
           </div>
         ))}
       </nav>
+
+      <div className="sidebar-footer">
+        {/* A full page load: /logout is served by the login service through nginx, not by the SPA. */}
+        <a className="nav-item" href="/logout">
+          <span className="item-icon"><LogOut size={18} /></span>
+          <span className="item-label">Log out</span>
+        </a>
+      </div>
     </aside>
   );
 };
