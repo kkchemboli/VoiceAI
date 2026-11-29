@@ -48,10 +48,12 @@ groups:
           summary: "API 5xx rate above 5%"
           description: "{{ $value | humanizePercentage }} of HTTP requests returned 5xx in the last 5 min. Inspect correlated Loki logs using the request ID."
 
-      # 4. API p95 latency above 3s (real histogram: http_request_duration_ms)
+      # 4. API p95 latency above 3s. The histogram is http_request_duration_ms with unit "ms";
+      #    the collector's Prometheus exporter appends the unit, so the series is
+      #    http_request_duration_ms_milliseconds_* (checked against a running collector).
       - alert: HttpLatencyHigh
         expr: |
-          histogram_quantile(0.95, sum(rate(http_request_duration_ms_bucket[5m])) by (le))
+          histogram_quantile(0.95, sum(rate(http_request_duration_ms_milliseconds_bucket[5m])) by (le))
             > 3000
         for: 2m
         labels:

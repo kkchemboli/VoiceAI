@@ -18,6 +18,10 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8080}
       REDIS_URL: redis://redis:6379/0
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      # Alertmanager posts alerts to /internal/alerts; they go to this number over Ziper.
+      DEFAULT_TRANSFER_NUMBER: ${DEFAULT_TRANSFER_NUMBER:-}
+      ZIPER_ACCESS_TOKEN: ${ZIPER_ACCESS_TOKEN:-}
+      ZIPER_INSTANCE_ID: ${ZIPER_INSTANCE_ID:-}
     expose:
       - "8000"
     depends_on:
@@ -97,6 +101,9 @@ services:
       context: .
       dockerfile: Dockerfile.backend
       target: celery-worker
+    # One pool process: dispatch runs one at a time under its lock anyway, and its gauges
+    # stay a single series instead of one stale value per process.
+    command: ["celery", "-A", "services.celery_worker.app", "worker", "--concurrency", "1", "--loglevel=info"]
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -143,6 +150,7 @@ services:
     cap_drop:
       - ALL
     environment:
+      SERVICE_NAME: celery-dialer
       OUTBOUND_RINGING_TIMEOUT_SECONDS: ${OUTBOUND_RINGING_TIMEOUT_SECONDS:-30}
       OUTBOUND_MAX_CALL_SECONDS: ${OUTBOUND_MAX_CALL_SECONDS:-600}
       REDIS_URL: redis://redis:6379/0
@@ -220,6 +228,9 @@ services:
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.131.0
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    # memory_limiter in the config (400 MiB + 100 spike) stays under this, so the collector
+    # sheds load before the kernel kills it, and cannot crowd out the voice agent.
+    mem_limit: 512m
     environment:
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}

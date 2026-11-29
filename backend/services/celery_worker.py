@@ -3,7 +3,7 @@ import datetime
 import logging
 import os
 import pytz
-from celery import Celery
+from celery import Celery, signals
 from dotenv import load_dotenv
 
 from services.supabase_client import get_supabase_client
@@ -35,11 +35,23 @@ from utils.distributed_lock import (
 load_dotenv()
 
 logger = logging.getLogger("celery-worker")
-configure_logging("celery-worker")
-configure_otel("celery-worker")
-init_sentry("celery-worker")
+# celery-worker and celery-dialer share this image; SERVICE_NAME tells them apart in telemetry.
+SERVICE_NAME = os.getenv("SERVICE_NAME", "celery-worker")
 
-start_health_server(port=int(os.getenv("HEALTH_PORT", "9010")))
+
+# Worker-only setup runs from Celery signals, not at import: the API imports this module
+# to send tasks, and import-time setup used to label the API's metrics as celery-worker.
+@signals.worker_init.connect
+def _init_worker(**_):
+    configure_logging(SERVICE_NAME)
+    init_sentry(SERVICE_NAME)
+    start_health_server(port=int(os.getenv("HEALTH_PORT", "9010")))
+
+
+@signals.worker_process_init.connect
+def _init_worker_process(**_):
+    # Each forked pool process gets its own meter provider, so its own service.instance.id.
+    configure_otel(SERVICE_NAME)
 
 redis_url = settings.redis_url
 app = Celery("campaign_worker", broker=redis_url)

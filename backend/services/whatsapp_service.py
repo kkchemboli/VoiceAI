@@ -15,9 +15,9 @@ WABRIDGE_MEDIA_TYPE = os.getenv("WABRIDGE_MEDIA_TYPE", "text")
 
 
 async def send_ziper_whatsapp(phone_number, message_text):
-    """Ziper.io WhatsApp API integration using standard URL parameters."""
+    """Ziper.io WhatsApp API integration using standard URL parameters. Returns True if Ziper accepted it."""
     if not phone_number:
-        return
+        return False
 
     clean_phone = _normalize_phone_e164(phone_number)
 
@@ -30,7 +30,7 @@ async def send_ziper_whatsapp(phone_number, message_text):
         logger.error(
             "Ziper.io credentials missing! Please check that ZIPER_ACCESS_TOKEN and ZIPER_INSTANCE_ID are correctly set in your .env file."
         )
-        return
+        return False
 
     try:
         url = "https://ziper.io/api/send.php"
@@ -46,11 +46,14 @@ async def send_ziper_whatsapp(phone_number, message_text):
             async with session.get(url, params=params) as response:
                 if response.status in [200, 201]:
                     logger.info(f"Successfully sent Ziper.io WhatsApp to {clean_phone}")
+                    return True
                 else:
                     resp_text = await response.text()
                     logger.error(f"Ziper.io API failed: {resp_text}")
+                    return False
     except Exception as e:
         logger.error(f"Error calling Ziper.io: {e}")
+        return False
 
 
 async def send_wabridge_whatsapp(phone_number, template_id=None):

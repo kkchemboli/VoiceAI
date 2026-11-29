@@ -9,8 +9,8 @@ receivers:
 processors:
   memory_limiter:
     check_interval: 5s
-    limit_mib: 1536
-    spike_limit_mib: 256
+    limit_mib: 400        # below the container's mem_limit (512m) in docker-compose.yml
+    spike_limit_mib: 100
   resourcedetection:
     detectors: [env, system]
     timeout: 10s
