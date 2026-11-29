@@ -98,7 +98,8 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `SUPABASE_URL` / `SUPABASE_KEY` | Durable storage and agent configuration |
 | `CAL_API_KEY` / `CAL_EVENT_ID` | Cal.com booking |
 | `GOOGLE_SHEET_URL` | Campaign lead sheet (runtime-configurable from the admin panel) |
-| `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary |
+| `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary / monitoring alerts |
+| `ZIPER_ACCESS_TOKEN` / `ZIPER_INSTANCE_ID` | Ziper.io WhatsApp: admin call summaries and monitoring alerts |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Call summary reports |
 | `REDIS_URL` | Celery broker, RAG index cache and build lock, runtime config store (default `redis://localhost:6379/0`) |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API |
@@ -204,6 +205,12 @@ signals.
 - FastAPI: metrics (`/metrics`) and request ID headers
 - Voice agent: call-correlated LLM traces in Langfuse, plus metrics; caught tool failures are marked as errors
 - Celery: task metrics (started count, sample counters)
+
+Each process exports as its own `service.instance.id` (host + PID), so forked workers do not
+overwrite each other's series; `celery-dialer` reports as its own service. Loki keeps logs for
+7 days. Every Prometheus alert goes through Alertmanager to the API's internal relay
+(`POST /internal/alerts`, not reachable through the frontend), which sends it to
+`DEFAULT_TRANSFER_NUMBER` over Ziper; a failed send returns 502 so Alertmanager retries.
 
 ## API Overview
 

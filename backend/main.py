@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from fastapi import FastAPI, HTTPException, Body, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,6 +12,7 @@ import asyncio
 from services.calendar_api import Calendar, FakeCalendar, CalComCalendar
 from services.celery_worker import app as celery_app
 from services.dispatch_signal import request_dispatch
+from services.whatsapp_service import send_ziper_whatsapp
 from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url, set_sheet_url
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
@@ -188,6 +190,30 @@ class BatchCallRequest(BaseModel):
 
 class SheetUrlUpdate(BaseModel):
     url: str
+
+
+# WhatsApp caps a message at 4096 characters.
+ALERT_MESSAGE_MAX_CHARS = 4000
+
+
+@app.post("/internal/alerts")
+async def relay_alerts(payload: dict = Body(...)):
+    """Alertmanager webhook: send firing and resolved alerts to DEFAULT_TRANSFER_NUMBER over Ziper.
+
+    Under /internal, not /api, so the frontend proxy (which forwards only /api/) never exposes it.
+    A failed send returns 502 so Alertmanager retries the notification.
+    """
+    lines = []
+    for alert in payload.get("alerts", []):
+        labels, notes = alert.get("labels", {}), alert.get("annotations", {})
+        head = f"[{alert.get('status', 'firing').upper()}] {labels.get('alertname', 'alert')} ({labels.get('severity', '-')})"
+        lines.append("\n".join(x for x in (head, notes.get("summary"), notes.get("description")) if x))
+    if not lines:
+        return {"sent": 0}
+    message = "\n\n".join(lines)[:ALERT_MESSAGE_MAX_CHARS]
+    if not await send_ziper_whatsapp(os.getenv("DEFAULT_TRANSFER_NUMBER"), message):
+        raise HTTPException(status_code=502, detail="WhatsApp alert not delivered")
+    return {"sent": len(lines)}
 
 
 @app.post("/api/outbound/call")

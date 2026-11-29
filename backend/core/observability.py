@@ -4,6 +4,7 @@ import contextvars
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import uuid
@@ -235,7 +236,11 @@ def configure_otel(service_name: str) -> None:
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
         from opentelemetry.sdk.resources import Resource
-        resource = Resource.create({"service.name": service_name})
+        # One instance per process: without it every process exports the same series and
+        # the collector keeps whichever arrived last (counters undercount, gauges flap).
+        resource = Resource.create(
+            {"service.name": service_name, "service.instance.id": f"{socket.gethostname()}-{os.getpid()}"}
+        )
         meter_provider = MeterProvider(
             resource=resource,
             metric_readers=[
