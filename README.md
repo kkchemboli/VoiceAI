@@ -100,6 +100,7 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `GOOGLE_SHEET_URL` | Campaign lead sheet (runtime-configurable from the admin panel) |
 | `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary / monitoring alerts |
 | `ZIPER_ACCESS_TOKEN` / `ZIPER_INSTANCE_ID` | Ziper.io WhatsApp: admin call summaries and monitoring alerts |
+| `ALERTMANAGER_USER` / `ALERTMANAGER_PASSWORD` | Login for the Alertmanager page on port 9093 (required: compose will not start without them) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Call summary reports |
 | `REDIS_URL` | Celery broker, RAG index cache and build lock, runtime config store (default `redis://localhost:6379/0`) |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API |
@@ -211,6 +212,12 @@ overwrite each other's series; `celery-dialer` reports as its own service. Loki 
 7 days. Every Prometheus alert goes through Alertmanager to the API's internal relay
 (`POST /internal/alerts`, not reachable through the frontend), which sends it to
 `DEFAULT_TRANSFER_NUMBER` over Ziper; a failed send returns 502 so Alertmanager retries.
+
+Alertmanager is not published directly. Port 9093 is `alertmanager-auth` (nginx), which sends
+every request through the `ops-login` sign-in page (`backend/ops_login.py`) first: a 12-hour
+session cookie, signed with a key generated at start (a restart signs everyone out), and
+`/logout` to end it. Use HTTPS (for example a tunnel) if 9093 is reachable from the internet:
+the password is otherwise sent in plain text.
 
 ## API Overview
 
