@@ -66,9 +66,9 @@ STUCK_CALL_AGE_SECONDS = 900  # 15 minutes
 
 # The SIP plan's channel limit. Calls queued, ringing or live never exceed it.
 MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "3"))
-# Celery drops a dial task not started within this, and a follow-up dispatch then marks
-# its row "expired" and dials it again. A queued row holds a line, so keep this short:
-# a healthy task starts within seconds because at most MAX_CONCURRENT_CALLS are queued.
+# Celery drops a dial task not started within this, and a follow-up dispatch then puts
+# its row back to "pending" and dials it again. A queued row counts as a line in use, so
+# keep this short: a healthy task starts within seconds.
 DIAL_TASK_EXPIRES_SECONDS = 120
 
 # Only one dispatch counts and claims lines at a time, or two runs could each fill every free line.
@@ -174,20 +174,20 @@ def record_inflight_gauges() -> None:
 
 
 def expire_stale_queued() -> int:
-    """Mark rows whose dial task Celery has already dropped as "expired", so they get dispatched again."""
+    """Put rows whose dial task Celery already dropped back to "pending"; the number never rang."""
     cutoff = (
         datetime.datetime.now(datetime.timezone.utc)
         - datetime.timedelta(seconds=DIAL_TASK_EXPIRES_SECONDS + 60)
     ).isoformat()
     expired = (
         supabase.table("outbound_calls")
-        .update({"status": "expired"})
+        .update({"status": "pending"})
         .eq("status", "queued")
         .lt("queued_at", cutoff)
         .execute()
     ).data or []
     if expired:
-        logger.warning("%d queued call(s) were never picked up and expired.", len(expired))
+        logger.warning("%d queued call(s) lost their dial task; returned to pending.", len(expired))
     return len(expired)
 
 
@@ -262,7 +262,7 @@ def _dispatch_locked() -> dict:
         pending = (
             supabase.table("outbound_calls")
             .select("id")
-            .in_("status", ["pending", "expired"])
+            .in_("status", ["pending", "expired"])  # "expired": rows from before lost tasks went to pending
             .order("created_at")
             .execute()
         ).data or []
@@ -297,7 +297,7 @@ def _dispatch_locked() -> dict:
                 headers=celery_task_headers(call_id=str(call_id)),
                 expires=DIAL_TASK_EXPIRES_SECONDS,
             )
-            # If the task is lost, no event says so: this follow-up marks the row expired and redials it.
+            # If the task is lost, no event says so: this follow-up returns the row to pending and redials it.
             dispatch_pending_calls.apply_async(kwargs={"follow_up": "expiry"}, countdown=DIAL_TASK_EXPIRES_SECONDS + 65)
             dispatched += 1
             logger.info(
@@ -448,7 +448,7 @@ def process_outbound_call(self, call_id: str):
                 {"status": "answered", "sip_status": "200", "answered_at": utc_now()}
             ).eq("id", call_id).eq("status", "calling").execute()
             # The agent wakes the dispatcher when the call ends. If the agent dies first, nothing
-            # does; by this time the call is past its LiveKit limit and no longer holds a line.
+            # does; by this time the call is past its LiveKit limit and no longer counts as a line in use.
             dispatch_pending_calls.apply_async(
                 kwargs={"follow_up": "answered", "call_id": call_id},
                 countdown=settings.outbound_max_call_seconds + 65,

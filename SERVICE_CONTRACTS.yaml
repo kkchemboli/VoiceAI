@@ -139,7 +139,7 @@ services:
         allowed_statuses:
           - pending          # waiting for the dispatcher
           - queued           # dispatcher sent the one dial task for this row (queued_at)
-          - expired          # that task was never picked up; dispatched again by its follow-up
+          - expired          # legacy: lost tasks now return to pending; old rows still dispatched
           - calling          # claimed by a worker, dial request about to go out (dialed_at)
           - answered         # callee picked up (answered_at); the agent writes the result
           - success          # written by the agent when an answered call ends (ended_at)
@@ -190,7 +190,7 @@ services:
           # If none joins (all full), the room is deleted and the row goes back to
           # pending without using a retry; the number never rang.
           no_agent_status: pending
-        # Short because a queued row holds a SIP line; at most MAX_CONCURRENT_CALLS are queued.
+        # Short because a queued row counts as a line in use.
         task_expires_seconds: 120
         enqueue:
           # Compare-and-swap before sending, so a row gets one task even if two
@@ -203,8 +203,8 @@ services:
         expiry:
           # Rows left in queued longer than task_expires_seconds + 60 had their
           # task dropped by Celery unrun; the number never rang, so they become
-          # "expired" and are dispatched again.
-          method: update where status = 'queued' and queued_at < now() - 180s set status = 'expired'
+          # "pending" again and are dispatched again.
+          method: update where status = 'queued' and queued_at < now() - 180s set status = 'pending'
         recovery:
           # A row left in "calling" means the worker died mid-dial. It is NOT
           # reset automatically: the number may already have connected and been

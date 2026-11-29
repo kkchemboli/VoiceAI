@@ -83,7 +83,7 @@ def test_stale_queued_row_expires_then_is_dispatched_again(db, sent):
         {"id": "b", "status": "queued", "queued_at": fresh},
     ]
     worker.expire_stale_queued()
-    assert [r["status"] for r in db.rows] == ["expired", "queued"]
+    assert [r["status"] for r in db.rows] == ["pending", "queued"]
     worker.dispatch_pending_calls.apply()
     assert [kw["args"][0] for kw in sent] == ["a"]
 

@@ -175,7 +175,7 @@ docker build -f Dockerfile.backend --target celery-worker -t expert-inst-celery-
    live than `MAX_CONCURRENT_CALLS` (your SIP plan's channel limit, default 3). A Redis lock lets
    one run count and claim lines at a time. It is the only producer of dial tasks. Two one-shot
    follow-ups cover what no event reports: a task not started within 2 minutes is dropped, and
-   about 3 minutes after queueing a dispatch marks its row `expired` and dials it again; about
+   about 3 minutes after queueing a dispatch returns its row to `pending` and dials it again; about
    11 minutes after an answer a dispatch frees the line if the agent died mid-call.
 5. `process_outbound_call` claims the record (queued → calling), waits for a voice agent to join
    the room (if none is free within 15 s the row goes back to `pending` and the number never
