@@ -50,6 +50,9 @@ async def wait_for_agent(lkapi, room_name: str) -> None:
         except api.TwirpError as error:
             if error.code != "not_found":  # the room appears only once the dispatch lands
                 raise NotDialedError(str(error)) from error
+        except Exception as error:
+            # A network blip before dialling must stay retryable, not fail a lead that never rang.
+            raise NotDialedError(str(error)) from error
         await asyncio.sleep(0.5)
     try:
         # Deleting the room cancels the dispatch, so an agent cannot turn up later in an empty room.

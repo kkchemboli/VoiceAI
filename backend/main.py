@@ -10,6 +10,7 @@ import datetime
 import asyncio
 from services.calendar_api import Calendar, FakeCalendar, CalComCalendar
 from services.celery_worker import app as celery_app
+from services.dispatch_signal import request_dispatch
 from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url, set_sheet_url
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
@@ -203,7 +204,8 @@ async def trigger_outbound_call(request: CallRequest):
         )
         call_record_id = response.data[0]["id"]
         set_correlation(call_id=str(call_record_id))
-        # dispatch_pending_calls is the only producer of dial tasks; it picks this row up within a minute.
+        # dispatch_pending_calls is the only producer of dial tasks; it dials this row once a line is free.
+        request_dispatch()
         return {"success": True, "call_id": call_record_id}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -224,6 +226,7 @@ async def trigger_batch_calls(request: BatchCallRequest):
                 })
             )
             call_ids.append(response.data[0]["id"])
+        request_dispatch()
         return {"success": True, "call_ids": call_ids, "count": len(call_ids)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

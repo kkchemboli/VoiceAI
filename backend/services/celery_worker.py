@@ -2,7 +2,6 @@ import asyncio
 import datetime
 import logging
 import os
-import sys
 import pytz
 from celery import Celery
 from dotenv import load_dotenv
@@ -30,6 +29,7 @@ from utils.distributed_lock import (
     acquire_lock,
     redis_client,
     release_lock,
+    wait_for_lock,
 )
 
 load_dotenv()
@@ -39,8 +39,7 @@ configure_logging("celery-worker")
 configure_otel("celery-worker")
 init_sentry("celery-worker")
 
-if "beat" not in (part.lower() for part in sys.argv):
-    start_health_server(port=int(os.getenv("HEALTH_PORT", "9010")))
+start_health_server(port=int(os.getenv("HEALTH_PORT", "9010")))
 
 redis_url = settings.redis_url
 app = Celery("campaign_worker", broker=redis_url)
@@ -54,12 +53,8 @@ app.conf.update(
     task_routes={"services.celery_worker.process_outbound_call": {"queue": "dial"}},
 )
 
-app.conf.beat_schedule = {
-    'dispatch-pending-calls-every-minute': {
-        'task': 'services.celery_worker.dispatch_pending_calls',
-        'schedule': 60.0,
-    },
-}
+# No beat schedule: dispatch runs on events (new leads, a call or dial ending, an agent
+# starting) plus one-shot follow-ups for the cases no event reports. See dispatch_pending_calls.
 app.conf.timezone = 'UTC'
 
 SUPABASE_URL = settings.supabase_url
@@ -71,9 +66,16 @@ STUCK_CALL_AGE_SECONDS = 900  # 15 minutes
 
 # The SIP plan's channel limit. Calls queued, ringing or live never exceed it.
 MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "3"))
-# Celery drops a dial task not started within this. Its row is then marked "expired"
-# by the next beat and dispatched again, so a backlog never dials stale work.
-DIAL_TASK_EXPIRES_SECONDS = 600
+# Celery drops a dial task not started within this, and a follow-up dispatch then puts
+# its row back to "pending" and dials it again. A queued row counts as a line in use, so
+# keep this short: a healthy task starts within seconds.
+DIAL_TASK_EXPIRES_SECONDS = 120
+
+# Only one dispatch counts and claims lines at a time, or two runs could each fill every free line.
+DISPATCH_LOCK = "dispatch:lock"
+DISPATCH_LOCK_TTL_SECONDS = 60  # far longer than a run; frees the lock if a worker dies holding it
+WINDOW_OPEN_KEY = "dispatch:window-open-scheduled"
+IST = pytz.timezone("Asia/Kolkata")
 
 supabase = get_supabase_client()
 
@@ -106,6 +108,8 @@ def import_campaign_leads(self):
                     call_ids = asyncio.run(run_bulk_dialer())
                     if span is not None:
                         span.set_attribute("celery.leads_imported", len(call_ids))
+                if call_ids:
+                    dispatch_pending_calls.delay()
                 logger.info("Campaign lead import completed (task_id=%s)", self.request.id)
                 return {"imported": len(call_ids)}
             except Exception as error:
@@ -157,6 +161,9 @@ def record_inflight_gauges() -> None:
         oldest = max(oldest, (now - stamp).total_seconds())
 
     metrics.record("voice_calls_inflight_oldest_seconds", oldest)
+    # Dispatch runs only on events, so the age above freezes between runs. Export when the
+    # oldest one started; the alert computes its age live (time() - this) and still fires.
+    metrics.record("voice_calls_inflight_oldest_started_epoch", now.timestamp() - oldest if rows else 0.0)
     if oldest > STUCK_CALL_AGE_SECONDS:
         logger.error(
             "%d call(s) dialled with no result yet; oldest is %.0fs old. These need manual "
@@ -166,21 +173,22 @@ def record_inflight_gauges() -> None:
         )
 
 
-def expire_stale_queued() -> None:
-    """Mark rows whose dial task Celery has already dropped as "expired", so they get dispatched again."""
+def expire_stale_queued() -> int:
+    """Put rows whose dial task Celery already dropped back to "pending"; the number never rang."""
     cutoff = (
         datetime.datetime.now(datetime.timezone.utc)
         - datetime.timedelta(seconds=DIAL_TASK_EXPIRES_SECONDS + 60)
     ).isoformat()
     expired = (
         supabase.table("outbound_calls")
-        .update({"status": "expired"})
+        .update({"status": "pending"})
         .eq("status", "queued")
         .lt("queued_at", cutoff)
         .execute()
     ).data or []
     if expired:
-        logger.warning("%d queued call(s) were never picked up and expired.", len(expired))
+        logger.warning("%d queued call(s) lost their dial task; returned to pending.", len(expired))
+    return len(expired)
 
 
 def count_lines_in_use() -> int:
@@ -202,15 +210,25 @@ def count_lines_in_use() -> int:
 
 
 @app.task(bind=True)
-def dispatch_pending_calls(self):
-    """Periodic dispatcher: enqueue a dial task for every pending call inside the calling window."""
+def dispatch_pending_calls(self, follow_up=None, call_id=None):
+    """Fill free SIP lines from the pending queue. Runs on events, never on a clock.
+
+    Triggered by: new leads (API, import), a dial ending without an answer, an agent
+    job ending, an agent starting, and the follow-ups scheduled below for what no event
+    reports (window opening, a lost dial task, a call whose agent died).
+
+    A follow-up dispatches only if what it covers happened ("expiry": a dial task was
+    lost; "answered": the agent never reported call_id's end). Otherwise a follow-up
+    would redial no-agent leads on its own, turning into a retry loop.
+    """
     token = attach_otel_context(extract_otel_context(self.request.headers))
     try:
         with correlation_context(task_id=self.request.id):
-            logger.info("Cron triggered: Dispatching pending calls (task_id=%s)...", self.request.id)
+            logger.info("Dispatch requested (task_id=%s)...", self.request.id)
             metrics.increment("celery_tasks_started_total")
 
             if not in_calling_window():
+                schedule_window_open()
                 logger.info("Outside of allowed calling window (08:00 - 20:00 IST). Skipping.")
                 return {"dispatched": 0}
 
@@ -218,59 +236,93 @@ def dispatch_pending_calls(self):
                 logger.error("Supabase client is not initialized. Cannot dispatch calls.")
                 return {"dispatched": 0}
 
+            if follow_up == "answered":
+                row = supabase.table("outbound_calls").select("status").eq("id", call_id).execute().data
+                if not row or row[0]["status"] != "answered":
+                    return {"dispatched": 0}  # the agent reported the end, and its event already dispatched
+
+            lock_token = wait_for_lock(redis_client, DISPATCH_LOCK, DISPATCH_LOCK_TTL_SECONDS, wait_seconds=30)
+            if lock_token is None:
+                # Another run is stuck holding the lock; this event must not be dropped.
+                raise self.retry(countdown=5, max_retries=12)
             try:
-                expire_stale_queued()
-                pending = (
-                    supabase.table("outbound_calls")
-                    .select("id")
-                    .in_("status", ["pending", "expired"])
-                    .order("created_at")
-                    .execute()
-                ).data or []
-                queued = (
-                    supabase.table("outbound_calls").select("id").eq("status", "queued").execute()
-                ).data or []
-                # A worker that crashes mid-burst leaves rows stuck in "pending".
-                # This is THE backlog signal for the "last call" debuggability
-                # guarantee — gauge what the dispatcher actually sees at each
-                # beat, so alerts measure truth, not a fabricated queue depth.
-                metrics.record("voice_calls_pending_total", float(len(pending)))
-                metrics.record("voice_calls_queued_gauge", float(len(queued)))
-
-                record_inflight_gauges()
-
-                room = max(0, MAX_CONCURRENT_CALLS - len(queued) - count_lines_in_use())
-                dispatched = 0
-                for record in pending[:room]:
-                    call_id = record["id"]
-                    # The status move is the enqueue decision: only the beat that wins it sends a task.
-                    claimed = (
-                        supabase.table("outbound_calls")
-                        .update({"status": "queued", "queued_at": utc_now()})
-                        .eq("id", call_id)
-                        .in_("status", ["pending", "expired"])
-                        .execute()
-                    )
-                    if not claimed.data:
-                        continue
-                    task = process_outbound_call.apply_async(
-                        args=[call_id],
-                        headers=celery_task_headers(call_id=str(call_id)),
-                        expires=DIAL_TASK_EXPIRES_SECONDS,
-                    )
-                    dispatched += 1
-                    logger.info(
-                        "Enqueued outbound call task (call_id=%s, task_id=%s)",
-                        call_id,
-                        task.id,
-                    )
-                logger.info("Dispatched %d pending call(s).", dispatched)
-                return {"dispatched": dispatched}
-            except Exception as error:
-                logger.exception("Error dispatching campaign queue: %s", error)
-                return {"dispatched": 0}
+                if follow_up == "expiry" and not expire_stale_queued():
+                    return {"dispatched": 0}  # the dial task was not lost
+                return _dispatch_locked()
+            finally:
+                release_lock(redis_client, DISPATCH_LOCK, lock_token)
     finally:
         detach_otel_context(token)
+
+
+def _dispatch_locked() -> dict:
+    """Count free lines and claim that many rows. Caller holds DISPATCH_LOCK."""
+    try:
+        expire_stale_queued()
+        pending = (
+            supabase.table("outbound_calls")
+            .select("id")
+            .in_("status", ["pending", "expired"])  # "expired": rows from before lost tasks went to pending
+            .order("created_at")
+            .execute()
+        ).data or []
+        queued = (
+            supabase.table("outbound_calls").select("id").eq("status", "queued").execute()
+        ).data or []
+        # A worker that crashes mid-burst leaves rows stuck in "pending".
+        # This is THE backlog signal for the "last call" debuggability
+        # guarantee — gauge what the dispatcher actually sees on each
+        # run, so alerts measure truth, not a fabricated queue depth.
+        metrics.record("voice_calls_pending_total", float(len(pending)))
+        metrics.record("voice_calls_queued_gauge", float(len(queued)))
+
+        record_inflight_gauges()
+
+        room = max(0, MAX_CONCURRENT_CALLS - len(queued) - count_lines_in_use())
+        dispatched = 0
+        for record in pending[:room]:
+            call_id = record["id"]
+            # The status move is the enqueue decision: only the run that wins it sends a task.
+            claimed = (
+                supabase.table("outbound_calls")
+                .update({"status": "queued", "queued_at": utc_now()})
+                .eq("id", call_id)
+                .in_("status", ["pending", "expired"])
+                .execute()
+            )
+            if not claimed.data:
+                continue
+            task = process_outbound_call.apply_async(
+                args=[call_id],
+                headers=celery_task_headers(call_id=str(call_id)),
+                expires=DIAL_TASK_EXPIRES_SECONDS,
+            )
+            # If the task is lost, no event says so: this follow-up returns the row to pending and redials it.
+            dispatch_pending_calls.apply_async(kwargs={"follow_up": "expiry"}, countdown=DIAL_TASK_EXPIRES_SECONDS + 65)
+            dispatched += 1
+            logger.info(
+                "Enqueued outbound call task (call_id=%s, task_id=%s)",
+                call_id,
+                task.id,
+            )
+        logger.info("Dispatched %d pending call(s).", dispatched)
+        return {"dispatched": dispatched}
+    except Exception as error:
+        logger.exception("Error dispatching campaign queue: %s", error)
+        return {"dispatched": 0}
+
+
+def schedule_window_open() -> None:
+    """Queue one dispatch for the next 08:00 IST; no event fires when the window opens."""
+    now = datetime.datetime.now(IST)
+    opens = now.replace(hour=8, minute=0, second=5, microsecond=0)
+    if now >= opens:
+        opens += datetime.timedelta(days=1)
+    ttl = int((opens - now).total_seconds()) + 1
+    # One scheduled run is enough; later events outside the window find the key and skip.
+    if redis_client.set(WINDOW_OPEN_KEY, "1", nx=True, ex=ttl):
+        dispatch_pending_calls.apply_async(eta=opens)
+        logger.info("Scheduled dispatch for window opening at %s", opens.isoformat())
 
 
 def utc_now() -> str:
@@ -293,8 +345,9 @@ def process_outbound_call(self, call_id: str):
         raise RuntimeError("Supabase client is not initialized")
 
     if not in_calling_window():
-        # Hand it back to the dispatcher, which re-queues it once the window opens.
+        # Hand it back; the dispatch below sees the closed window and books the 08:00 run.
         supabase.table("outbound_calls").update({"status": "pending"}).eq("id", call_id).eq("status", "queued").execute()
+        dispatch_pending_calls.delay()
         logger.info("Outside calling window, deferring (call_id=%s)", call_id)
         return {"status": "deferred", "call_id": call_id}
 
@@ -364,6 +417,8 @@ def process_outbound_call(self, call_id: str):
                     ).eq("id", call_id).eq("status", "calling").execute()
                     metrics.increment("voice_calls_error_total")
                     logger.warning("Outbound call not dialled (call_id=%s): %s", call_id, error)
+                    if out_of_retries:
+                        dispatch_pending_calls.delay()  # the line is free again
                     raise
                 except DialFailedError as error:
                     supabase.table("outbound_calls").update(
@@ -374,6 +429,7 @@ def process_outbound_call(self, call_id: str):
                             "ended_at": utc_now(),
                         }
                     ).eq("id", call_id).execute()
+                    dispatch_pending_calls.delay()  # the line is free again
                     logger.info("Outbound call not answered (call_id=%s, status=%s)", call_id, error.status)
                     return {"status": error.status, "call_id": call_id}
                 except Exception as error:
@@ -383,6 +439,7 @@ def process_outbound_call(self, call_id: str):
                     ).eq("id", call_id).execute()
                     metrics.increment("voice_calls_error_total")
                     logger.exception("Outbound call failed (call_id=%s, task_id=%s)", call_id, self.request.id)
+                    dispatch_pending_calls.delay()  # the line is free again
                     raise
                 if span is not None:
                     span.set_attribute("celery.task.status", "answered")
@@ -390,6 +447,12 @@ def process_outbound_call(self, call_id: str):
             supabase.table("outbound_calls").update(
                 {"status": "answered", "sip_status": "200", "answered_at": utc_now()}
             ).eq("id", call_id).eq("status", "calling").execute()
+            # The agent wakes the dispatcher when the call ends. If the agent dies first, nothing
+            # does; by this time the call is past its LiveKit limit and no longer counts as a line in use.
+            dispatch_pending_calls.apply_async(
+                kwargs={"follow_up": "answered", "call_id": call_id},
+                countdown=settings.outbound_max_call_seconds + 65,
+            )
             logger.info("Outbound call answered (call_id=%s, task_id=%s)", call_id, self.request.id)
             return {"status": "answered", "call_id": call_id}
     finally:

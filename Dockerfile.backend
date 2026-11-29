@@ -47,12 +47,5 @@ ENV SERVICE_NAME=celery-worker
 STOPSIGNAL SIGTERM
 CMD ["celery", "-A", "services.celery_worker.app", "worker", "--loglevel=info"]
 
-# Celery beat runtime: periodic schedule dispatch only. Run exactly one
-# instance unless a distributed scheduler is introduced.
-FROM backend-base AS celery-beat
-ENV SERVICE_NAME=celery-beat
-STOPSIGNAL SIGTERM
-CMD ["celery", "-A", "services.celery_worker.app", "beat", "--loglevel=info"]
-
 # Compatibility target for callers that still use --target celery.
 FROM celery-worker AS celery

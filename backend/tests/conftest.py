@@ -1,6 +1,9 @@
 import os
 import sys
 from types import SimpleNamespace
+from unittest import mock
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -63,3 +66,29 @@ class FakeSupabase:
 
     def table(self, _name):
         return FakeQuery(self.rows)
+
+
+class FakeRedis:
+    """Just SET NX EX, for the dispatcher's one-shot window booking."""
+
+    def __init__(self):
+        self.keys = {}
+
+    def set(self, name, value, nx=False, ex=None):
+        if nx and name in self.keys:
+            return None
+        self.keys[name] = value
+        return True
+
+
+@pytest.fixture(autouse=True)
+def wakes(monkeypatch):
+    """Record every dispatch wake-up instead of sending it, and grant the dispatch lock."""
+    from services import celery_worker as worker
+
+    sent = []
+    monkeypatch.setattr(worker.dispatch_pending_calls, "apply_async", lambda *a, **kw: sent.append(kw) or mock.Mock(id="w"))
+    monkeypatch.setattr(worker, "wait_for_lock", lambda *a, **kw: "lock-token")
+    monkeypatch.setattr(worker, "release_lock", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "redis_client", FakeRedis())
+    return sent

@@ -139,7 +139,7 @@ services:
         allowed_statuses:
           - pending          # waiting for the dispatcher
           - queued           # dispatcher sent the one dial task for this row (queued_at)
-          - expired          # that task was never picked up; dispatched again next beat
+          - expired          # legacy: lost tasks now return to pending; old rows still dispatched
           - calling          # claimed by a worker, dial request about to go out (dialed_at)
           - answered         # callee picked up (answered_at); the agent writes the result
           - success          # written by the agent when an answered call ends (ended_at)
@@ -153,7 +153,28 @@ services:
           reject_on_worker_loss: true
           prefetch_multiplier: 1
       - name: services.celery_worker.dispatch_pending_calls
-        schedule_owner: celery-beat
+        # No schedule. Runs on events, each of which only wakes it (it never adds calls):
+        triggers:
+          - leads inserted (POST /api/outbound/call, /api/outbound/batch, import_campaign_leads)
+          - dial ended without an answer (busy, no_answer, declined, invalid_number, failed)
+          - voice-agent job ended, any reason (after it writes the result: one shutdown callback)
+          - voice-agent worker started (leads held while no agent ran)
+        # One-shot follow-ups for what no event reports:
+        follow_ups:
+          - when: outside 08:00-20:00 IST
+            run_at: next 08:00 IST, booked once (redis key dispatch:window-open-scheduled)
+          - when: a row is queued
+            run_after_seconds: task_expires_seconds + 65   # its task may be lost
+          - when: a call is answered
+            run_after_seconds: OUTBOUND_MAX_CALL_SECONDS + 65   # the agent may die mid-call
+        # A row returned by the no-agent path does NOT trigger a dispatch; the agent's
+        # job-ended event does, once a slot is actually free.
+        lock:
+          # Count-and-claim is one critical section, or two runs could each fill every free
+          # line. TTL frees the lock if a worker dies holding it; a run that cannot get it
+          # within 30s retries (5s, up to 12 times) rather than dropping the event.
+          key: dispatch:lock
+          ttl_seconds: 60
         idempotency_key: outbound_calls.id
         durable_status_field: outbound_calls.status
         allowed_statuses: same as import_campaign_leads
@@ -169,10 +190,11 @@ services:
           # If none joins (all full), the room is deleted and the row goes back to
           # pending without using a retry; the number never rang.
           no_agent_status: pending
-        task_expires_seconds: 600
+        # Short because a queued row counts as a line in use.
+        task_expires_seconds: 120
         enqueue:
-          # Compare-and-swap before sending, so a row gets one task even when
-          # beats overlap or several beat replicas run.
+          # Compare-and-swap before sending, so a row gets one task even if two
+          # dispatch runs ever overlap.
           method: update where id = ? and status in ('pending', 'expired') set status = 'queued', queued_at = now()
         claim:
           # Second compare-and-swap in the worker: exactly one task moves a row
@@ -181,8 +203,8 @@ services:
         expiry:
           # Rows left in queued longer than task_expires_seconds + 60 had their
           # task dropped by Celery unrun; the number never rang, so they become
-          # "expired" and are dispatched again.
-          method: update where status = 'queued' and queued_at < now() - 660s set status = 'expired'
+          # "pending" again and are dispatched again.
+          method: update where status = 'queued' and queued_at < now() - 180s set status = 'pending'
         recovery:
           # A row left in "calling" means the worker died mid-dial. It is NOT
           # reset automatically: the number may already have connected and been
@@ -193,6 +215,9 @@ services:
           detect_with:
             - voice_calls_inflight_total
             - voice_calls_inflight_oldest_seconds
+            # Gauges update only when dispatch runs, so the stored age freezes between
+            # runs; the alert uses time() minus this start time to age it live.
+            - voice_calls_inflight_oldest_started_epoch
           # FIXED 2026-09-27. These two gauges previously exported nothing at all.
           # The callback imported opentelemetry.metrics.Measurement, which no
           # longer exists in the SDK this repo pins (1.39.1). Because the callback
@@ -265,22 +290,6 @@ services:
       # own timer in case the SIP limit is not applied.
       ringing_timeout: OUTBOUND_RINGING_TIMEOUT_SECONDS (default 30)
       max_call_duration: OUTBOUND_MAX_CALL_SECONDS (default 600)
-
-  celery-beat:
-    protocol: redis-celery
-    broker: REDIS_URL
-    # Run EXACTLY ONE instance. There is no distributed scheduler and no leader
-    # election here, so N replicas means N dispatches per interval.
-    #
-    # Extra replicas no longer send duplicate tasks: the pending -> queued
-    # compare-and-swap lets only one beat enqueue each row. They still double
-    # the dispatcher's reads. Do not "fix" that by adding a lock unless you
-    # also accept that a lost lock stalls the queue.
-    singleton: true
-    max_replicas: 1
-    schedules:
-      - task: services.celery_worker.dispatch_pending_calls
-        interval_seconds: 60
 
   redis:
     protocol: redis
