@@ -38,6 +38,8 @@ services:
       dockerfile: Dockerfile.backend
       target: voice-agent
     restart: unless-stopped
+    # SIGTERM makes the worker stop taking calls and wait for live ones; the 10s default would cut them off.
+    stop_grace_period: 720s  # OUTBOUND_MAX_CALL_SECONDS (600) + margin
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -101,6 +103,11 @@ services:
     cap_drop:
       - ALL
     environment:
+      # The dispatcher runs here: it caps calls at the SIP plan limit and needs the call
+      # time limits to tell a live call from a stuck row.
+      MAX_CONCURRENT_CALLS: ${MAX_CONCURRENT_CALLS:-3}
+      OUTBOUND_RINGING_TIMEOUT_SECONDS: ${OUTBOUND_RINGING_TIMEOUT_SECONDS:-30}
+      OUTBOUND_MAX_CALL_SECONDS: ${OUTBOUND_MAX_CALL_SECONDS:-600}
       REDIS_URL: redis://redis:6379/0
       SUPABASE_URL: ${SUPABASE_URL:-}
       SUPABASE_KEY: ${SUPABASE_KEY:-}

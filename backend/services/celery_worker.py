@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 from services.supabase_client import get_supabase_client
 from services.bulk_dialer import run_bulk_dialer
-from services.vobiz_outbound import DialFailedError, NotDialedError, make_outbound_call
+from services.vobiz_outbound import DialFailedError, NoAgentAvailableError, NotDialedError, make_outbound_call
 from core.config import settings
 from core.observability import (
     attach_otel_context,
@@ -69,8 +69,8 @@ SUPABASE_KEY = settings.supabase_key
 # the agent died before writing the result. Comfortably longer than any real call.
 STUCK_CALL_AGE_SECONDS = 900  # 15 minutes
 
-# At most this many rows sit in "queued" at once; each beat tops the queue back up.
-DISPATCH_BATCH_SIZE = int(os.getenv("DISPATCH_BATCH_SIZE", "20"))
+# The SIP plan's channel limit. Calls queued, ringing or live never exceed it.
+MAX_CONCURRENT_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "3"))
 # Celery drops a dial task not started within this. Its row is then marked "expired"
 # by the next beat and dispatched again, so a backlog never dials stale work.
 DIAL_TASK_EXPIRES_SECONDS = 600
@@ -183,6 +183,24 @@ def expire_stale_queued() -> None:
         logger.warning("%d queued call(s) were never picked up and expired.", len(expired))
 
 
+def count_lines_in_use() -> int:
+    """Rows that can still hold a SIP line. Older ones are stuck rows (a dead worker or agent), not live calls."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def since(seconds: int) -> str:
+        return (now - datetime.timedelta(seconds=seconds)).isoformat()
+
+    ringing = (
+        supabase.table("outbound_calls").select("id").eq("status", "calling")
+        .gt("dialed_at", since(settings.outbound_ringing_timeout_seconds + 60)).execute()
+    ).data or []
+    live = (
+        supabase.table("outbound_calls").select("id").eq("status", "answered")
+        .gt("answered_at", since(settings.outbound_max_call_seconds + 60)).execute()
+    ).data or []
+    return len(ringing) + len(live)
+
+
 @app.task(bind=True)
 def dispatch_pending_calls(self):
     """Periodic dispatcher: enqueue a dial task for every pending call inside the calling window."""
@@ -221,7 +239,7 @@ def dispatch_pending_calls(self):
 
                 record_inflight_gauges()
 
-                room = max(0, DISPATCH_BATCH_SIZE - len(queued))
+                room = max(0, MAX_CONCURRENT_CALLS - len(queued) - count_lines_in_use())
                 dispatched = 0
                 for record in pending[:room]:
                     call_id = record["id"]
@@ -329,6 +347,13 @@ def process_outbound_call(self, call_id: str):
                             call_id=str(call_id),
                         )
                     )
+                except NoAgentAvailableError as error:
+                    # Every agent is full and the number never rang: back to the dispatcher, no retry used.
+                    supabase.table("outbound_calls").update(
+                        {"status": "pending", "dialed_at": None}
+                    ).eq("id", call_id).eq("status", "calling").execute()
+                    logger.info("No agent free, call returned to pending (call_id=%s): %s", call_id, error)
+                    return {"status": "no_agent", "call_id": call_id}
                 except NotDialedError as error:
                     out_of_retries = self.request.retries >= self.max_retries
                     # Hand the row back to the retry that Celery is about to schedule.

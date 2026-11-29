@@ -29,7 +29,7 @@ def rows(db, n, status="pending"):
 
 
 def test_two_beats_send_one_task_per_row(db, sent, monkeypatch):
-    monkeypatch.setattr(worker, "DISPATCH_BATCH_SIZE", 100)
+    monkeypatch.setattr(worker, "MAX_CONCURRENT_CALLS", 100)
     rows(db, 3)
     worker.dispatch_pending_calls.apply()
     worker.dispatch_pending_calls.apply()
@@ -38,12 +38,41 @@ def test_two_beats_send_one_task_per_row(db, sent, monkeypatch):
     assert {r["status"] for r in db.rows} == {"queued"} and all(r["queued_at"] for r in db.rows)
 
 
-def test_batch_limit_counts_rows_already_queued(db, sent, monkeypatch):
-    monkeypatch.setattr(worker, "DISPATCH_BATCH_SIZE", 5)
-    rows(db, 3, "queued")
+def ago(seconds):
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)).isoformat()
+
+
+def test_trunk_limit_counts_queued_ringing_and_live_calls(db, sent, monkeypatch):
+    monkeypatch.setattr(worker, "MAX_CONCURRENT_CALLS", 5)
+    rows(db, 1, "queued")
+    db.rows += [
+        {"id": "r", "status": "calling", "dialed_at": ago(5)},
+        {"id": "l", "status": "answered", "answered_at": ago(120)},
+    ]
     rows(db, 10)
     worker.dispatch_pending_calls.apply()
     assert len(sent) == 2
+
+
+def test_full_trunk_dispatches_nothing(db, sent, monkeypatch):
+    monkeypatch.setattr(worker, "MAX_CONCURRENT_CALLS", 3)
+    db.rows += [{"id": str(i), "status": "answered", "answered_at": ago(30)} for i in range(3)]
+    rows(db, 5)
+    worker.dispatch_pending_calls.apply()
+    assert sent == []
+
+
+def test_stuck_rows_do_not_hold_lines(db, sent, monkeypatch):
+    monkeypatch.setattr(worker, "MAX_CONCURRENT_CALLS", 3)
+    s = worker.settings
+    db.rows += [
+        {"id": "c", "status": "calling", "dialed_at": ago(s.outbound_ringing_timeout_seconds + 120)},
+        {"id": "a", "status": "answered", "answered_at": ago(s.outbound_max_call_seconds + 120)},
+        {"id": "n", "status": "calling", "dialed_at": None},
+    ]
+    rows(db, 5)
+    worker.dispatch_pending_calls.apply()
+    assert len(sent) == 3
 
 
 def test_stale_queued_row_expires_then_is_dispatched_again(db, sent):

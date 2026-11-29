@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import time
 import uuid
 import json
 import logging
@@ -28,6 +29,34 @@ SIP_STATUS_MAP = {
 
 class NotDialedError(Exception):
     """Failed before the SIP dial request was sent, so the number never rang. Safe to retry."""
+
+
+class NoAgentAvailableError(NotDialedError):
+    """No agent took the job in time (all full), so the number never rang. Wait for a free agent; not a fault."""
+
+
+# An agent joins within a few seconds when one is free; past this, every agent is full.
+AGENT_JOIN_TIMEOUT_SECONDS = 15
+
+
+async def wait_for_agent(lkapi, room_name: str) -> None:
+    """Return once an agent is in the room, so nobody answers to silence."""
+    deadline = time.monotonic() + AGENT_JOIN_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            res = await lkapi.room.list_participants(api.ListParticipantsRequest(room=room_name))
+            if any(p.kind == api.ParticipantInfo.Kind.AGENT for p in res.participants):
+                return
+        except api.TwirpError as error:
+            if error.code != "not_found":  # the room appears only once the dispatch lands
+                raise NotDialedError(str(error)) from error
+        await asyncio.sleep(0.5)
+    try:
+        # Deleting the room cancels the dispatch, so an agent cannot turn up later in an empty room.
+        await lkapi.room.delete_room(api.DeleteRoomRequest(room=room_name))
+    except Exception:
+        logger.warning("Could not delete room after no agent joined", extra={"room_name": room_name})
+    raise NoAgentAvailableError(f"no agent joined within {AGENT_JOIN_TIMEOUT_SECONDS}s")
 
 
 class DialFailedError(Exception):
@@ -108,6 +137,8 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
             logger.info("Agent dispatched successfully", extra={"dispatch_id": dispatch.id})
         except Exception as error:
             raise NotDialedError(str(error)) from error
+
+        await wait_for_agent(lkapi, room_name)
 
         logger.info("Initiating SIP call", extra={"room_name": room_name})
         try:
