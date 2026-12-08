@@ -13,8 +13,10 @@ class FakeQuery:
 
     def __init__(self, rows):
         self.rows, self.filters, self.op, self.payload, self.n = rows, [], "select", None, None
+        self.count_mode = None
 
-    def select(self, *_):
+    def select(self, *_, count=None):
+        self.count_mode = count
         return self
 
     def eq(self, col, val):
@@ -52,12 +54,15 @@ class FakeQuery:
         if self.op == "insert":
             row = {"id": str(len(self.rows) + 1), **self.payload}
             self.rows.append(row)
-            return SimpleNamespace(data=[row])
-        hits = [r for r in self.rows if all(f(r) for f in self.filters)][: self.n]
+            return SimpleNamespace(data=[row], count=None)
+        matched = [r for r in self.rows if all(f(r) for f in self.filters)]
+        hits = matched[: self.n]
         if self.op == "update":
             for r in hits:
                 r.update(self.payload)
-        return SimpleNamespace(data=[dict(r) for r in hits])
+        data = [dict(r) for r in hits]
+        count = len(matched) if self.count_mode == "exact" else None
+        return SimpleNamespace(data=data, count=count)
 
 
 class FakeSupabase:
@@ -66,6 +71,27 @@ class FakeSupabase:
 
     def table(self, _name):
         return FakeQuery(self.rows)
+
+    def rpc(self, name, params=None):
+        params = params or {}
+        if name != "claim_outbound_calls":
+            raise NotImplementedError(name)
+        limit = max(int(params.get("p_limit", 0)), 0)
+        if limit == 0:
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=[]))
+        # Mirror the SQL function: oldest eligible rows first, FIFO.
+        eligible = sorted(
+            (r for r in self.rows if r.get("status") in ("pending", "expired")),
+            key=lambda r: r.get("created_at") or "",
+        )
+        claimed = []
+        for row in eligible:
+            row["status"] = "queued"
+            row["queued_at"] = row.get("queued_at") or "claimed-at"
+            claimed.append(dict(row))
+            if len(claimed) >= limit:
+                break
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=claimed))
 
 
 class FakeRedis:
