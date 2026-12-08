@@ -12,8 +12,9 @@ OpenTelemetry observability stack.
 ## Highlights
 
 - **Inbound & outbound calling** over LiveKit rooms, integrated with SIP trunks (Vobiz / Twilio / Telnyx).
-- **Durable outbound dialing** — calls are persisted in Supabase, claimed idempotently by Celery workers,
-  and dispatched only inside the calling window (08:00–20:00 IST).
+- **Durable outbound dialing** — calls are persisted in Supabase, claimed atomically by the
+  `claim_outbound_calls` database RPC (`FOR UPDATE SKIP LOCKED`), and dispatched only inside the
+  calling window (08:00–20:00 IST).
 - **Campaign dialing from Google Sheets** — one-click sequential dialing of every lead in a sheet.
 - **Human-like conversation** — Sarvam AI (STT/TTS), OpenAI LLM, Silero VAD, dynamic language locking, audio stability patches.
 - **RAG knowledge engine** — answers grounded in local TXT/PDF files, Google Sheets, and a Supabase knowledge base.
@@ -173,9 +174,13 @@ docker build -f Dockerfile.backend --target celery-worker -t expert-inst-celery-
 4. The dispatcher (`dispatch_pending_calls`) runs on events, not on a clock: when leads are
    added, when a dial ends without an answer, when a voice-agent job ends, and when a voice
    agent starts. **Only between 08:00–20:00 IST** (outside it, it books one run for 08:00), it
-   moves rows to `queued` and sends one dial task for each, never more calls queued, ringing or
-   live than `MAX_CONCURRENT_CALLS` (your SIP plan's channel limit, default 3). A Redis lock lets
-   one run count and claim lines at a time. It is the only producer of dial tasks. Two one-shot
+   counts free lines and asks the `claim_outbound_calls(p_limit)` database RPC for the next
+   eligible calls. The RPC selects `pending`/`expired` rows ordered by `created_at` with
+   `FOR UPDATE SKIP LOCKED`, marks them `queued` in one atomic statement, and returns only what
+   this dispatcher may send, so two dispatchers cannot claim and start the same call. It sends
+   one dial task per claimed row, never more calls queued, ringing or live than
+   `MAX_CONCURRENT_CALLS` (your SIP plan's channel limit, default 3). A Redis lock still lets one
+   run count and claim lines at a time. It is the only producer of dial tasks. Two one-shot
    follow-ups cover what no event reports: a task not started within 2 minutes is dropped, and
    about 3 minutes after queueing a dispatch returns its row to `pending` and dials it again; about
    11 minutes after an answer a dispatch frees the line if the agent died mid-call.

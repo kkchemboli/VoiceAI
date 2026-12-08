@@ -267,43 +267,49 @@ def dispatch_pending_calls(self, follow_up=None, call_id=None):
         detach_otel_context(token)
 
 
+def _count_rows(*, statuses=None, status=None) -> int:
+    """Count matching rows without fetching the full queue."""
+    query = supabase.table("outbound_calls").select("id", count="exact")
+    if statuses is not None:
+        query = query.in_("status", statuses)
+    if status is not None:
+        query = query.eq("status", status)
+    response = query.limit(0).execute()
+    count = getattr(response, "count", None)
+    if count is None:
+        return len(response.data or [])
+    return count
+
+
 def _dispatch_locked() -> dict:
     """Count free lines and claim that many rows. Caller holds DISPATCH_LOCK."""
     try:
         expire_stale_queued()
-        pending = (
-            supabase.table("outbound_calls")
-            .select("id")
-            .in_("status", ["pending", "expired"])  # "expired": rows from before lost tasks went to pending
-            .order("created_at")
-            .execute()
-        ).data or []
-        queued = (
-            supabase.table("outbound_calls").select("id").eq("status", "queued").execute()
-        ).data or []
+        pending_count = _count_rows(statuses=["pending", "expired"])
+        queued_count = _count_rows(status="queued")
         # A worker that crashes mid-burst leaves rows stuck in "pending".
         # This is THE backlog signal for the "last call" debuggability
         # guarantee — gauge what the dispatcher actually sees on each
         # run, so alerts measure truth, not a fabricated queue depth.
-        metrics.record("voice_calls_pending_total", float(len(pending)))
-        metrics.record("voice_calls_queued_gauge", float(len(queued)))
+        metrics.record("voice_calls_pending_total", float(pending_count))
+        metrics.record("voice_calls_queued_gauge", float(queued_count))
 
         record_inflight_gauges()
 
-        room = max(0, MAX_CONCURRENT_CALLS - len(queued) - count_lines_in_use())
+        room = max(0, MAX_CONCURRENT_CALLS - queued_count - count_lines_in_use())
+        if room <= 0:
+            logger.info("Dispatched 0 pending call(s).")
+            return {"dispatched": 0}
+
+        # Atomically claim only the next eligible calls in the DB. The RPC marks them queued
+        # and returns them, so concurrent dispatchers cannot start the same call.
+        claimed = (
+            supabase.rpc("claim_outbound_calls", {"p_limit": room}).execute().data or []
+        )
+
         dispatched = 0
-        for record in pending[:room]:
+        for record in claimed:
             call_id = record["id"]
-            # The status move is the enqueue decision: only the run that wins it sends a task.
-            claimed = (
-                supabase.table("outbound_calls")
-                .update({"status": "queued", "queued_at": utc_now()})
-                .eq("id", call_id)
-                .in_("status", ["pending", "expired"])
-                .execute()
-            )
-            if not claimed.data:
-                continue
             task = process_outbound_call.apply_async(
                 args=[call_id],
                 headers=celery_task_headers(call_id=str(call_id)),
