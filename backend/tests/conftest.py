@@ -77,14 +77,20 @@ class FakeSupabase:
         if name != "claim_outbound_calls":
             raise NotImplementedError(name)
         limit = max(int(params.get("p_limit", 0)), 0)
+        if limit == 0:
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=[]))
+        # Mirror the SQL function: oldest eligible rows first, FIFO.
+        eligible = sorted(
+            (r for r in self.rows if r.get("status") in ("pending", "expired")),
+            key=lambda r: r.get("created_at") or "",
+        )
         claimed = []
-        for row in self.rows:
-            if row.get("status") in ("pending", "expired"):
-                row["status"] = "queued"
-                row["queued_at"] = row.get("queued_at") or "claimed-at"
-                claimed.append(dict(row))
-                if len(claimed) >= limit:
-                    break
+        for row in eligible:
+            row["status"] = "queued"
+            row["queued_at"] = row.get("queued_at") or "claimed-at"
+            claimed.append(dict(row))
+            if len(claimed) >= limit:
+                break
         return SimpleNamespace(execute=lambda: SimpleNamespace(data=claimed))
 
 

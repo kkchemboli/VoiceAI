@@ -194,6 +194,13 @@ docker build -f Dockerfile.backend --target celery-worker -t expert-inst-celery-
 
 Calls can also be added manually (`/api/outbound/call`) or in batches (`/api/outbound/batch`); the API wakes the dispatcher, which dials them as soon as a line is free.
 
+**Database prerequisites:** apply `supabase/migrations/20261128000200_claim_outbound_calls.sql`
+to the Supabase project **before** deploying the `celery-worker` image. The worker falls back to the
+older per-row conditional claim when the RPC is missing, but the atomic batch claim is only active
+once the migration is applied. The function grants `EXECUTE` only to `service_role`, so the worker's
+`SUPABASE_KEY` must be a service-role key, not the public/publishable key. Keep
+`MAX_CONCURRENT_CALLS` at or below the RPC's 100-row per-call ceiling.
+
 ## Telephony Integration
 
 The agent relies purely on LiveKit audio rooms, so it works with any SIP carrier (Vobiz, Twilio,

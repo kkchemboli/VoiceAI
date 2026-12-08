@@ -38,6 +38,33 @@ def test_two_beats_send_one_task_per_row(db, sent, monkeypatch):
     assert {r["status"] for r in db.rows} == {"queued"} and all(r["queued_at"] for r in db.rows)
 
 
+def test_claim_rpc_zero_limit_claims_nothing(db):
+    rows(db, 3)
+    assert db.rpc("claim_outbound_calls", {"p_limit": 0}).execute().data == []
+    assert {r["status"] for r in db.rows} == {"pending"}
+
+
+def test_claim_rpc_claims_oldest_first(db):
+    db.rows += [
+        {"id": "new", "status": "pending", "created_at": "2026-01-02T00:00:00+00:00"},
+        {"id": "old", "status": "pending", "created_at": "2026-01-01T00:00:00+00:00"},
+    ]
+    claimed = db.rpc("claim_outbound_calls", {"p_limit": 1}).execute().data
+    assert [r["id"] for r in claimed] == ["old"]
+
+
+def test_dispatch_falls_back_when_rpc_unavailable(db, sent, monkeypatch):
+    def no_rpc(*_args, **_kwargs):
+        raise RuntimeError("function public.claim_outbound_calls does not exist")
+
+    monkeypatch.setattr(db, "rpc", no_rpc)
+    monkeypatch.setattr(worker, "MAX_CONCURRENT_CALLS", 2)
+    rows(db, 3)
+    assert worker.dispatch_pending_calls.apply().result == {"dispatched": 2}
+    assert sorted(kw["args"][0] for kw in sent) == ["0", "1"]
+    assert sum(r["status"] == "queued" for r in db.rows) == 2
+
+
 def ago(seconds):
     return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)).isoformat()
 

@@ -281,6 +281,39 @@ def _count_rows(*, statuses=None, status=None) -> int:
     return count
 
 
+def _claim_outbound_calls(room: int) -> list:
+    """Claim up to `room` eligible rows, atomically when the RPC is available.
+
+    The RPC is the primary path. If its migration has not been applied yet, fall
+    back to the previous per-row conditional claim: still safe against two
+    workers starting the same call, just not a single atomic batch.
+    """
+    try:
+        return supabase.rpc("claim_outbound_calls", {"p_limit": room}).execute().data or []
+    except Exception as error:
+        logger.warning("claim_outbound_calls RPC unavailable, using legacy claim: %s", error)
+        rows = (
+            supabase.table("outbound_calls")
+            .select("id")
+            .in_("status", ["pending", "expired"])
+            .order("created_at")
+            .limit(room)
+            .execute()
+        ).data or []
+        claimed = []
+        for row in rows:
+            won = (
+                supabase.table("outbound_calls")
+                .update({"status": "queued", "queued_at": utc_now()})
+                .eq("id", row["id"])
+                .in_("status", ["pending", "expired"])
+                .execute()
+            ).data or []
+            if won:
+                claimed.append({"id": row["id"]})
+        return claimed
+
+
 def _dispatch_locked() -> dict:
     """Count free lines and claim that many rows. Caller holds DISPATCH_LOCK."""
     try:
@@ -303,9 +336,7 @@ def _dispatch_locked() -> dict:
 
         # Atomically claim only the next eligible calls in the DB. The RPC marks them queued
         # and returns them, so concurrent dispatchers cannot start the same call.
-        claimed = (
-            supabase.rpc("claim_outbound_calls", {"p_limit": room}).execute().data or []
-        )
+        claimed = _claim_outbound_calls(room)
 
         dispatched = 0
         for record in claimed:
