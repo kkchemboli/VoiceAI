@@ -27,8 +27,8 @@ OpenTelemetry observability stack.
 | --- | --- | --- |
 | `api` | Uvicorn/FastAPI | HTTP control plane: call queueing, configuration, knowledge base, call logs, calendar, health endpoints |
 | `voice-agent` | LiveKit worker (`agent.py`) | LiveKit voice sessions, conversation orchestration, STT/TTS, booking & transfer tools, RAG |
-| `celery-worker` | Celery worker | Asynchronous work: campaign lead import and the event-driven dispatch |
-| `celery-dialer` | Celery worker on the `dial` queue | Outbound call execution (via LiveKit SIP); waits only until the call is answered |
+| `celery-worker` | Celery worker (vm1) | Asynchronous work: campaign lead import and the event-driven dispatch. **The only dispatcher.** |
+| `celery-dialer` | Celery worker on the `dial` queue (vm2) | Outbound call execution (via LiveKit SIP); waits only until the call is answered. Never dispatches. |
 | `redis` | Redis 7 | Celery broker, short-lived coordination state, distributed bulk-import lock |
 | `frontend` | Nginx + static build | React/Vite admin panel; proxies `/api` to the `api` service |
 | `otel-collector` | OpenTelemetry collector | Receives OTLP, fans out to Prometheus, Loki, and Langfuse traces |
@@ -38,6 +38,15 @@ OpenTelemetry observability stack.
 Runtime boundaries, contracts, and configuration ownership are documented in
 [`docs/container-service-boundaries.md`](docs/container-service-boundaries.md) and
 [`SERVICE_CONTRACTS.yaml`](SERVICE_CONTRACTS.yaml).
+
+**Single-dispatcher design:** only the `celery-worker` VM runs `dispatch_pending_calls` and
+holds the Redis `dispatch:lock`; the `celery-dialer` VM only consumes the `dial` queue. One
+dispatcher is enough (and is the intended design) for this deployment: with a single
+dispatcher, a Redis lock expiring mid-run cannot cause two runs to over-dispatch past
+`MAX_CONCURRENT_CALLS`, because there is no second dispatcher to take over. Another dispatcher
+is not required. Only if you ever run dispatch from more than one VM does the lock stop being
+sufficient, and the count-and-claim decision should move into one atomic database transaction.
+
 
 ## Tech Stack
 
