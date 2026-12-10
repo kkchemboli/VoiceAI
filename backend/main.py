@@ -99,6 +99,16 @@ async def request_observability(request: Request, call_next):
         service_context.reset(service_token)
 
 
+async def _redis_health() -> tuple[bool, str]:
+    """Ping Redis without blocking the event loop; used by readiness checks."""
+    try:
+        await asyncio.to_thread(redis_client.ping)
+        return True, "ok"
+    except Exception as exc:
+        logger.warning("Redis readiness check failed: %s", exc)
+        return False, "unreachable"
+
+
 @app.get("/health/live")
 async def liveness_check():
     """Confirm that the API process is running and able to serve requests."""
@@ -109,24 +119,28 @@ async def liveness_check():
 async def readiness_check():
     """Report whether startup dependencies have completed initialization."""
     startup_complete = getattr(app.state, "startup_complete", False)
+    redis_ok, redis_status = await _redis_health()
+    ready = startup_complete and redis_ok
     payload = {
-        "status": "ready" if startup_complete else "not_ready",
+        "status": "ready" if ready else "not_ready",
         "dependencies": {
             "calendar": "initialized" if startup_complete else "initializing",
             "supabase": "configured" if SUPABASE_URL and SUPABASE_KEY else "optional_or_unconfigured",
+            "redis": redis_status,
         },
     }
-    if not startup_complete:
+    if not ready:
         return JSONResponse(status_code=503, content=payload)
     return payload
 
 
 # Enable CORS for frontend development
 cors_origins = list(settings.cors_allowed_origins)
+cors_allow_all = cors_origins == ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=True,
+    allow_origins=["*"] if cors_allow_all else cors_origins,
+    allow_credentials=not cors_allow_all,
     allow_methods=["*"],
     allow_headers=["*"],
 )

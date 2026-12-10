@@ -7,7 +7,7 @@ A human-like AI voice agent designed to converse with prospects over the phone. 
 - **Telegram** to receive a summarized report of the call once it is complete.
 
 ## Requirements
-- Python 3.9, 3.10, or 3.11
+- Python 3.12
 - LiveKit Cloud account (for hosting the room/SIP integration)
 - Sarvam AI API Key
 - Groq API Key

@@ -1,0 +1,64 @@
+services:
+  # Voice-agent workers. Scale with: docker compose up -d --scale voice-agent=N
+  voice-agent:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.backend
+      target: voice-agent
+    restart: unless-stopped
+    stop_grace_period: 720s  # OUTBOUND_MAX_CALL_SECONDS (600) + margin
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Point this at VM1's private IP, e.g. http://10.0.0.10:4317
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:?Set to http://<VM1-private-ip>:4317}
+      OTEL_TRACES_ENABLED: "true"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python3"
+        - "-c"
+        - "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:9011/health/live', timeout=2); sys.exit(0)"
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - backend
+
+  # Dial-only workers (queue: dial). Scale with: docker compose up -d --scale celery-dialer=N
+  celery-dialer:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.backend
+      target: celery-worker
+    command: ["celery", "-A", "services.celery_worker.app", "worker", "-Q", "dial", "--loglevel=info"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SERVICE_NAME: celery-dialer
+      # Point this at VM1's private IP, e.g. http://10.0.0.10:4317
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:?Set to http://<VM1-private-ip>:4317}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:9010/health/live', timeout=2); sys.exit(0)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - backend
+
+networks:
+  backend:
+    driver: bridge

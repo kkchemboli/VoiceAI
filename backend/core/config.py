@@ -58,6 +58,9 @@ class Settings:
     # beyond that is shed by CPU-based admission control at load_threshold.
     voice_num_idle_processes: int
     voice_load_threshold: float
+    # LiveKit agent name – give each VM a unique name so the dispatcher
+    # routes jobs only to the VM that registered that name.
+    voice_agent_name: str
     # Outbound call limits, enforced by LiveKit SIP and again by the agent's own timer.
     outbound_ringing_timeout_seconds: int
     outbound_max_call_seconds: int
@@ -94,6 +97,7 @@ class Settings:
             voice_load_threshold=_float_or(os.getenv("VOICE_LOAD_THRESHOLD"), 0.7),
             outbound_ringing_timeout_seconds=_int_or(os.getenv("OUTBOUND_RINGING_TIMEOUT_SECONDS"), 30),
             outbound_max_call_seconds=_int_or(os.getenv("OUTBOUND_MAX_CALL_SECONDS"), 600),
+            voice_agent_name=os.getenv("VOICE_AGENT_NAME", "outbound_caller"),
         )
 
 
