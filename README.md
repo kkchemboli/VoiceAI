@@ -47,7 +47,6 @@ dispatcher, a Redis lock expiring mid-run cannot cause two runs to over-dispatch
 is not required. Only if you ever run dispatch from more than one VM does the lock stop being
 sufficient, and the count-and-claim decision should move into one atomic database transaction.
 
-
 ## Tech Stack
 
 - **Backend:** Python 3.12, FastAPI, Uvicorn, Pydantic, Celery, Redis
@@ -116,7 +115,7 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `LOGIN_MAX_FAILURES` / `LOGIN_FAILURE_WINDOW_SECONDS` | Failed-login rate limit (defaults: 5 failures per 900 seconds per client IP) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Call summary reports |
 | `REDIS_URL` | Celery broker, RAG index cache and build lock, runtime config store (default `redis://localhost:6379/0`) |
-| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API. Default `*` supports the random free Quick Tunnel URL; set to the exact `https://<...>` origin for a stable/named tunnel. |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API. Default is the localhost allowlist (`http://localhost:8080`); for a Quick Tunnel set the exact `https://<...>` origin instead of `*`. The deployed SPA is same-origin through nginx, so CORS is not needed in production. |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` | Langfuse project credentials and region/self-hosted URL for voice-agent traces |
 
 Secrets are injected at runtime only; they are never baked into images or committed.
@@ -233,6 +232,8 @@ Users are defined in Supabase (`public.ops_users`) with roles:
 - `admin`: dashboard + admin/ops surfaces (Grafana, Alertmanager)
 - `viewer`: dashboard only
 
+Usernames are case-sensitive (exact match in Supabase: `admin` is not `Admin`).
+
 The frontend's nginx checks every request with ops-login, so the dashboard and every `/api/` call
 need a session; only `/health`, `/login` and `/logout` are open. A session lasts 12 hours, is
 signed with a key generated at start (a restart signs everyone out), and **Log out** in the
@@ -257,9 +258,10 @@ docker compose up -d --build cloudflared frontend
 docker compose logs -f cloudflared   # look for the https://....trycloudflare.com URL
 ```
 
-Use that HTTPS URL for the dashboard. Keep `COOKIE_SECURE=true` (default). Because the random URL
-changes on restart, `CORS_ALLOWED_ORIGINS` defaults to `*` for this mode; for tighter CORS, set it
-to the exact printed `https://<random>.trycloudflare.com` origin (update after restarts).
+Use that HTTPS URL for the dashboard. Keep `COOKIE_SECURE=true` (default). The SPA is same-origin
+through nginx, so it does not need CORS; if the API is ever called cross-origin (e.g. from the
+Quick Tunnel URL), set `CORS_ALLOWED_ORIGINS` to the exact printed
+`https://<random>.trycloudflare.com` origin instead of `*` (update after restarts).
 
 #### Option B: stable hostname (recommended for real use)
 Create a named Cloudflare Tunnel in Zero Trust, route `https://<dashboard-domain>` to
@@ -292,6 +294,10 @@ ssh -N -L 9093:127.0.0.1:9093 -L 3000:127.0.0.1:3000 your-user@your-vm-ip
 
 then open `http://localhost:9093` or `http://localhost:3000`. (A plain `ssh -L ...` drops you into a
 remote shell and does not forward ports by itself — use `-N`.)
+
+Prefer reaching these admin UIs over HTTPS where possible. The `__Host-` Secure session cookie can
+be rejected by some browsers (notably Safari) over a plain `http://localhost` SSH tunnel; use an
+HTTPS tunnel instead. Set `COOKIE_SECURE=false` only for local plain-HTTP testing.
 
 ## API Overview
 

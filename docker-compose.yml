@@ -15,6 +15,9 @@ services:
       CAL_API_KEY: ${CAL_API_KEY:-}
       CAL_EVENT_ID: ${CAL_EVENT_ID:-}
       GOOGLE_SHEET_URL: ${GOOGLE_SHEET_URL:-}
+      # The deployed SPA is same-origin through nginx, so it does not need CORS.
+      # If the API is ever called cross-origin, set the exact origin (e.g.
+      # https://<name>.trycloudflare.com or a named tunnel hostname); avoid "*" on an exposed API.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8080}
       REDIS_URL: redis://redis:6379/0
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
@@ -202,6 +205,30 @@ services:
       retries: 5
       start_period: 5s
 
+  # Public HTTPS entrypoint: Cloudflare terminates TLS and connects to frontend over a
+  # private tunnel. Do not publish frontend:8080 directly.
+  #
+  # Default: free Quick Tunnel (no account) with a random https://<random>.trycloudflare.com URL.
+  # The URL changes on restart; see logs: docker compose logs cloudflared
+  #
+  # For a stable hostname (recommended for real use), create a named Cloudflare Tunnel and use:
+  #   command: ["tunnel", "--no-autoupdate", "run", "--token", "${CLOUDFLARE_TUNNEL_TOKEN}"]
+  #   environment:
+  #     CLOUDFLARE_TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set}
+  cloudflared:
+    image: cloudflare/cloudflared:2025.1.0
+    command: ["tunnel", "--no-autoupdate", "--url", "http://frontend:8080"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      frontend:
+        condition: service_healthy
+    networks:
+      - backend
+
   frontend:
     build:
       context: .
@@ -211,8 +238,10 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    ports:
-      - "8080:8080"
+    # No public host port. Cloudflared reaches this service over the internal Docker network.
+    # For local plain-HTTP debugging only, temporarily bind 127.0.0.1:8080:8080.
+    expose:
+      - "8080"
     depends_on:
       api:
         condition: service_healthy
@@ -282,7 +311,7 @@ services:
       - SETGID
     volumes:
       - ./alertmanager-auth/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    # Local-only: reach it from your laptop with an SSH tunnel (see README).
+    # Local-only, admin-only: reach it from your laptop with an SSH tunnel (see README).
     ports:
       - "127.0.0.1:9093:9093"
     depends_on:
@@ -307,9 +336,15 @@ services:
     cap_drop:
       - ALL
     environment:
-      # Fail closed: compose refuses to start without them, so there is never an empty login.
-      APP_USER: ${APP_USER:?APP_USER must be set}
-      APP_PASSWORD: ${APP_PASSWORD:?APP_PASSWORD must be set}
+      # HTTPS-only cookie by default. Set false only for local plain-HTTP development.
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      # Trust Cloudflare/nginx forwarded client IP headers for login rate limiting.
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-5}
+      LOGIN_FAILURE_WINDOW_SECONDS: ${LOGIN_FAILURE_WINDOW_SECONDS:-900}
+      # Per-user identities/roles are stored in Supabase (ops_users table).
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_KEY: ${SUPABASE_KEY:-}
     expose:
       - "8080"
     healthcheck:
@@ -360,9 +395,9 @@ services:
         condition: service_healthy
       loki:
         condition: service_started
-    # Local-only: reach it from your laptop with an SSH tunnel (see README).
-    ports:
-      - "127.0.0.1:3000:3000"
+    # Not published directly: grafana-auth enforces admin-only ops-login access.
+    expose:
+      - "3000"
     networks:
       - backend
     healthcheck:
@@ -370,6 +405,31 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
+
+  # Admin-only login gate in front of Grafana.
+  grafana-auth:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    volumes:
+      - ./grafana-auth/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    # Local-only, admin-only: reach it from your laptop with an SSH tunnel (see README).
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      grafana:
+        condition: service_healthy
+      ops-login:
+        condition: service_healthy
+    networks:
+      - backend
 
 volumes:
   alertmanager-data:
