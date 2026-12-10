@@ -1,39 +1,233 @@
 {
-  "annotations": {"list": []},
+  "annotations": {
+    "list": []
+  },
   "editable": true,
   "graphTooltip": 0,
   "panels": [
     {
-      "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 16,
+        "x": 0,
+        "y": 0
+      },
       "id": 1,
-      "title": "HTTP Requests per Second",
-      "type": "timeseries",
-      "targets": [{"expr": "sum(rate(http_requests_total[5m]))", "refId": "A"}]
-    },
-    {
-      "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
-      "id": 2,
-      "title": "HTTP 5xx Rate",
-      "type": "timeseries",
-      "targets": [{"expr": "sum(rate(http_requests_5xx_total[5m]))", "refId": "A"}]
-    },
-    {
-      "datasource": {"type": "loki", "uid": "loki"},
-      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 8},
-      "id": 3,
-      "title": "Recent Service Errors",
+      "title": "Recent Service Errors & Warnings (all services)",
+      "description": "Actionable errors/warnings across api/worker/dialer/voice-agent. For a specific call: Explore -> {service_name=\"voice-agent\"} |= \"<call_id>\".",
       "type": "logs",
-      "targets": [{"expr": "{level=\"ERROR\"}", "queryType": "range", "refId": "A"}]
+      "targets": [
+        {
+          "expr": "{service_name=~\".+\"} | detected_level=~\"ERROR|WARN|WARNING\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "id": 2,
+      "title": "SLO: missed-call rate (1h)",
+      "description": "Missed = dial reached callee but not answered (no_answer/busy/rejected). Rate = missed / (answered + missed) over 1h. Log-derived (celery-dialer). Returns 0% when there are no misses in range.",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "(sum(count_over_time({service_name=\"celery-dialer\"} |= \"not answered\" [1h])) or vector(0)) / clamp_min((sum(count_over_time({service_name=\"celery-dialer\"} |= \"Call answered\" [1h])) or vector(0)) + (sum(count_over_time({service_name=\"celery-dialer\"} |= \"not answered\" [1h])) or vector(0)), 1)",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.2
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 16,
+        "y": 5
+      },
+      "id": 3,
+      "title": "SLO: missed calls (1h)",
+      "description": "Count of calls not answered (callee no-answer/busy/rejected) in last 1h. Log-derived. Returns 0 when there are no misses in range.",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(count_over_time({service_name=\"celery-dialer\"} |= \"not answered\" [1h])) or vector(0)",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "id": 4,
+      "title": "Stuck-call detection (dispatcher warnings/errors)",
+      "description": "Dispatcher logs when in-flight calls are stuck/need manual inspection (crashed worker/agent) or queued tasks lost. True stuck age/active-call gauges are NOT exported as metrics currently.",
+      "type": "logs",
+      "targets": [
+        {
+          "expr": "{service_name=~\"celery-worker|celery-dialer\"} |~ \"(?i)stuck|no result yet|manual inspection|lost their dial task|do NOT reset\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "id": 5,
+      "title": "Delivery latency (dial task duration, seconds)",
+      "description": "Approx delivery/handle latency from celery task 'succeeded in Xs' logs (process_outbound_call). Log-derived, not a real histogram metric.",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "max_over_time({service_name=\"celery-dialer\"} |= \"process_outbound_call\" |= \"succeeded in\" | regexp \"succeeded in (?P<dur>[0-9]+\\\\.[0-9]+)s\" | unwrap dur [5m])",
+          "queryType": "range",
+          "refId": "A",
+          "legendFormat": "max task duration (s)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 18
+      },
+      "id": 6,
+      "title": "LLM/STT/TTS failures (voice-agent errors/warnings)",
+      "description": "Provider/LLM/STT/TTS failures (e.g. 429 insufficient_quota). Shows log lines; not a metric counter.",
+      "type": "logs",
+      "targets": [
+        {
+          "expr": "{service_name=\"voice-agent\"} |~ \"(?i)insufficient_quota|credit_balance_exhausted|429|rate limit|failed to generate|STT|TTS|llm\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ]
     }
   ],
   "schemaVersion": 41,
-  "tags": ["expert-institute", "services"],
-  "templating": {"list": []},
-  "time": {"from": "now-6h", "to": "now"},
+  "tags": [
+    "expert-institute",
+    "services"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
   "title": "Expert Institute Service Overview",
   "uid": "expert-institute-overview",
   "version": 1

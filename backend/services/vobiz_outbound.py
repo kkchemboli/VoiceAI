@@ -132,7 +132,7 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
             logger.info("Dispatching outbound agent")
             dispatch = await lkapi.agent_dispatch.create_dispatch(
                 api.CreateAgentDispatchRequest(
-                    agent_name="outbound_caller",
+                    agent_name=settings.voice_agent_name,
                     room=room_name,
                     metadata=metadata
                 )

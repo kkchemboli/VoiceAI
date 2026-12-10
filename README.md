@@ -78,7 +78,7 @@ Runtime boundaries, contracts, and configuration ownership are documented in
 
 ## Prerequisites
 
-- Python 3.9–3.12 (backend), Node 20 (frontend)
+- Python 3.12 (backend), Node 20 (frontend)
 - A [LiveKit Cloud](https://livekit.io) account (rooms, SIP, agent dispatch)
 - [Supabase](https://supabase.com) project (call logs, config, knowledge base)
 - API keys: OpenAI, Sarvam AI, and optionally Groq
@@ -101,10 +101,14 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `GOOGLE_SHEET_URL` | Campaign lead sheet (runtime-configurable from the admin panel) |
 | `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary / monitoring alerts |
 | `ZIPER_ACCESS_TOKEN` / `ZIPER_INSTANCE_ID` | Ziper.io WhatsApp: admin call summaries and monitoring alerts |
-| `APP_USER` / `APP_PASSWORD` | The one sign-in for the dashboard (8080) and Alertmanager (9093); required, compose will not start without them |
+| `SUPABASE_URL` / `SUPABASE_KEY` | Used by ops-login to load per-user identities/roles from `public.ops_users` (required for sign-in) |
+| `CLOUDFLARE_TUNNEL_TOKEN` | Only for a named/stable Cloudflare Tunnel. Not needed for the default free Quick Tunnel (`trycloudflare.com`). |
+| `COOKIE_SECURE` | `true` (default) sets `__Host-ops_session` with `Secure`; set `false` only for local plain-HTTP development |
+| `TRUST_PROXY_HEADERS` | `true` (default) trusts `CF-Connecting-IP` / `X-Forwarded-For` for login rate limiting behind Cloudflare/nginx |
+| `LOGIN_MAX_FAILURES` / `LOGIN_FAILURE_WINDOW_SECONDS` | Failed-login rate limit (defaults: 5 failures per 900 seconds per client IP) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Call summary reports |
 | `REDIS_URL` | Celery broker, RAG index cache and build lock, runtime config store (default `redis://localhost:6379/0`) |
-| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API. Default `*` supports the random free Quick Tunnel URL; set to the exact `https://<...>` origin for a stable/named tunnel. |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` | Langfuse project credentials and region/self-hosted URL for voice-agent traces |
 
 Secrets are injected at runtime only; they are never baked into images or committed.
@@ -228,22 +232,69 @@ overwrite each other's series; `celery-dialer` reports as its own service. Loki 
 ### Sign-in and access
 
 The whole app is behind one sign-in page (`backend/ops_login.py`, the `ops-login` service).
-The frontend's nginx checks every request with it, so the dashboard and every `/api/` call
+Users are defined in Supabase (`public.ops_users`) with roles:
+- `admin`: dashboard + admin/ops surfaces (Grafana, Alertmanager)
+- `viewer`: dashboard only
+
+The frontend's nginx checks every request with ops-login, so the dashboard and every `/api/` call
 need a session; only `/health`, `/login` and `/logout` are open. A session lasts 12 hours, is
 signed with a key generated at start (a restart signs everyone out), and **Log out** in the
-sidebar ends it. Browsers share cookies across ports, so the same sign-in covers Alertmanager.
+sidebar ends it. Browsers share cookies across ports on the same host, so the same sign-in can
+cover admin-gated local ops endpoints when accessed through their gated endpoints.
 
-Alertmanager (`127.0.0.1:9093`, through the same sign-in) and Grafana (`127.0.0.1:3000`, its own
-login) listen on the VM only. Reach them from your laptop through SSH, which also encrypts
-the traffic:
+### Public access (Cloudflare Tunnel + HTTPS)
+
+The dashboard is exposed **only** through a Cloudflare Tunnel (`cloudflared` service). Do not
+publish `frontend:8080` to the host/internet. Cloudflare terminates TLS; the tunnel carries traffic
+to `http://frontend:8080` over the private Docker network. All non-dashboard surfaces (Grafana,
+Alertmanager, Prometheus, Loki, API, Redis, OTEL collector) remain private/internal; admin UIs are
+exposed only via localhost binds behind admin-role auth.
+
+#### Option A: free random domain (no Cloudflare account) — default
+The default `cloudflared` command runs a **Quick Tunnel** and prints a random
+`https://<random>.trycloudflare.com` URL (no token/account needed). The URL changes whenever the
+`cloudflared` container restarts.
+
+```bash
+docker compose up -d --build cloudflared frontend
+docker compose logs -f cloudflared   # look for the https://....trycloudflare.com URL
+```
+
+Use that HTTPS URL for the dashboard. Keep `COOKIE_SECURE=true` (default). Because the random URL
+changes on restart, `CORS_ALLOWED_ORIGINS` defaults to `*` for this mode; for tighter CORS, set it
+to the exact printed `https://<random>.trycloudflare.com` origin (update after restarts).
+
+#### Option B: stable hostname (recommended for real use)
+Create a named Cloudflare Tunnel in Zero Trust, route `https://<dashboard-domain>` to
+`http://frontend:8080`, enable **Always Use HTTPS** and **HSTS** at the edge, then switch the
+`cloudflared` service to token mode (commented in `docker-compose.yml`) and set:
+
+```env
+CLOUDFLARE_TUNNEL_TOKEN=<token>
+CORS_ALLOWED_ORIGINS=https://<dashboard-domain>
+```
+
+Session cookies are `__Host-ops_session` with `Secure; HttpOnly; SameSite=Strict; Path=/` by
+default, so credentials and session cookies are only sent over HTTPS. For local plain-HTTP
+development only, set `COOKIE_SECURE=false` and temporarily bind `127.0.0.1:8080:8080` for the
+frontend.
+
+App-level login rate limiting is enabled for `POST /login` (defaults: 5 failures / 15 minutes per
+client IP, process-local; resets on restart). Cloudflare WAF/rate-limit rules for `POST /login` are
+recommended as edge defense-in-depth (available with a Cloudflare-managed zone/tunnel setup).
+
+### Admin-only ops access (SSH tunnel)
+
+Alertmanager (`127.0.0.1:9093`) and Grafana (`127.0.0.1:3000`) remain bound to localhost on the VM
+and are gated by ops-login **admin** role (`viewer` users get 403). Reach them from your laptop
+with an SSH tunnel (leave it running in a terminal):
 
 ```bash
 ssh -N -L 9093:127.0.0.1:9093 -L 3000:127.0.0.1:3000 your-user@your-vm-ip
 ```
 
-then open `http://localhost:9093` or `http://localhost:3000`. The dashboard on 8080 stays public:
-put it behind HTTPS (for example a Cloudflare Tunnel), or the password and session cookie cross
-the network in plain text.
+then open `http://localhost:9093` or `http://localhost:3000`. (A plain `ssh -L ...` drops you into a
+remote shell and does not forward ports by itself — use `-N`.)
 
 ## API Overview
 

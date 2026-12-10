@@ -556,7 +556,7 @@ if __name__ == "__main__":
 
     cli.run_app(
         WorkerOptions(
-            agent_name="outbound_caller",
+            agent_name=settings.voice_agent_name,
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
             num_idle_processes=settings.voice_num_idle_processes,
