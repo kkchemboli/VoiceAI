@@ -107,10 +107,9 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `SARVAM_STT_MODEL` / `SARVAM_TTS_MODEL` / `SARVAM_TTS_SPEAKER` / `SARVAM_TTS_PACE` | Voice models and voice (defaults `saaras:v3` / `bulbul:v3` / `roopa` / `1.05`) |
 | `LLM_TEMPERATURE` / `TTS_TEMPERATURE` | Conversation LLM / TTS temperatures (defaults `0.1` / `0.6`) |
 | `CALLING_WINDOW_START_HOUR` / `CALLING_WINDOW_END_HOUR` | Outbound dialling window in `TZ` (defaults 8–20) |
-| `ALLOW_FAKE_CALENDAR` | `true` only for local dev: without `CAL_API_KEY` the agent/API refuse to start instead of silently booking against a fake calendar |
 | `GROQ_API_KEY` / `GROQ_LLM_MODEL` | Groq STT/LLM (optional) |
 | `SUPABASE_URL` / `SUPABASE_KEY` | Durable storage and agent configuration |
-| `CAL_API_KEY` / `CAL_EVENT_ID` | Cal.com booking (required unless `ALLOW_FAKE_CALENDAR=true`) |
+| `CAL_API_KEY` / `CAL_EVENT_ID` | Cal.com booking (required; the agent/API refuse to start without it) |
 | `CAL_ATTENDEE_EMAIL_DOMAIN` | Domain for synthesized Cal.com attendee emails (default `example.com`) |
 | `GOOGLE_SHEET_URL` | Campaign lead sheet (runtime-configurable from the admin panel) |
 | `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary / monitoring alerts |

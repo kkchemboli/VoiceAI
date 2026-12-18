@@ -11,7 +11,7 @@ import time
 from typing import Optional
 
 from rag import RAGEngine, KnowledgeDoc
-from services.calendar_api import CalComCalendar, FakeCalendar
+from services.calendar_api import CalComCalendar
 from tools.transfer_functions import TransferFunctions
 
 from livekit.agents import AutoSubscribe, JobContext, JobProcess, WorkerOptions, cli, llm
@@ -251,15 +251,9 @@ async def entrypoint(ctx: JobContext):
     except Exception as e:
         tz_info = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-    if settings.cal_api_key:
-        cal = CalComCalendar(api_key=settings.cal_api_key, timezone=timezone, event_id=settings.cal_event_id)
-    elif settings.allow_fake_calendar:
-        logger.warning("CAL_API_KEY not set; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
-        cal = FakeCalendar(timezone=timezone)
-    else:
-        raise RuntimeError(
-            "CAL_API_KEY is not configured. Set it, or set ALLOW_FAKE_CALENDAR=true for local development."
-        )
+    if not settings.cal_api_key:
+        raise RuntimeError("CAL_API_KEY is not configured. Set it in the deployment environment.")
+    cal = CalComCalendar(api_key=settings.cal_api_key, timezone=timezone, event_id=settings.cal_event_id)
     await cal.initialize()
 
     _slots_map = {}

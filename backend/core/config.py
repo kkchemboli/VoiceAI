@@ -23,12 +23,6 @@ def _int_or(value: Optional[str], fallback: int) -> int:
     return fallback if parsed is None else parsed
 
 
-def _bool_or(value: Optional[str], fallback: bool) -> bool:
-    if value is None:
-        return fallback
-    return value.strip().lower() in {"1", "true", "yes"}
-
-
 def _float_or(value: Optional[str], fallback: float) -> float:
     if not value:
         return fallback
@@ -68,9 +62,6 @@ class Settings:
     # Allowed outbound calling window, in settings.timezone.
     calling_window_start_hour: int
     calling_window_end_hour: int
-    # FakeCalendar is never substituted silently: without CAL_API_KEY the
-    # process fails to start unless this is explicitly enabled.
-    allow_fake_calendar: bool
     cal_attendee_email_domain: str
     zipper_access_token: Optional[str]
     zipper_instance_id: Optional[str]
@@ -132,7 +123,6 @@ class Settings:
             groq_llm_model=os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b"),
             calling_window_start_hour=window_start,
             calling_window_end_hour=window_end,
-            allow_fake_calendar=_bool_or(os.getenv("ALLOW_FAKE_CALENDAR"), False),
             cal_attendee_email_domain=os.getenv("CAL_ATTENDEE_EMAIL_DOMAIN", "example.com"),
             zipper_access_token=os.getenv("ZIPER_ACCESS_TOKEN") or os.getenv("ZIPER_API_TOKEN"),
             zipper_instance_id=os.getenv("ZIPER_INSTANCE_ID"),

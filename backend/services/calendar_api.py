@@ -4,7 +4,6 @@ import base64
 import datetime
 import hashlib
 import logging
-import random
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlencode
@@ -63,79 +62,6 @@ class Calendar(Protocol):
     async def list_bookings(
         self, *, start_time: datetime.datetime, end_time: datetime.datetime
     ) -> list[dict]: ...
-
-
-class FakeCalendar(Calendar):
-    def __init__(
-        self, *, timezone: str, slots: list[AvailableSlot] | None = None
-    ) -> None:
-        self.tz = _tz_or_utc(timezone)
-        self._slots: list[AvailableSlot] = []
-        self._bookings: list[dict] = []
-
-        if slots is not None:
-            self._slots.extend(slots)
-            return
-
-        today = datetime.datetime.now(self.tz).date()
-        for day_offset in range(1, 90):
-            current_day = today + datetime.timedelta(days=day_offset)
-            if current_day.weekday() >= 5:
-                continue
-
-            day_start = datetime.datetime.combine(
-                current_day, datetime.time(9, 0), tzinfo=self.tz
-            )
-            slots_in_day = [
-                day_start + datetime.timedelta(minutes=30 * i)
-                for i in range(int((17 - 9) * 2))
-            ]
-
-            num_slots = random.randint(3, 6)
-            chosen = random.sample(slots_in_day, num_slots)
-
-            for slot_start in sorted(chosen):
-                self._slots.append(
-                    AvailableSlot(start_time=slot_start, duration_min=30)
-                )
-
-    async def initialize(self) -> None:
-        pass
-
-    async def close(self) -> None:
-        pass
-
-    async def schedule_appointment(
-        self,
-        *,
-        start_time: datetime.datetime,
-        attendee_name: str = "",
-        phone_number: str = "",
-    ) -> str:
-        self._slots = [slot for slot in self._slots if slot.start_time != start_time]
-        self._bookings.append(
-            {
-                "start": start_time.isoformat(),
-                "attendee": {"name": attendee_name, "phone": phone_number},
-            }
-        )
-        return "Appointment scheduled successfully (Fake)."
-
-    async def list_available_slots(
-        self, *, start_time: datetime.datetime, end_time: datetime.datetime
-    ) -> list[AvailableSlot]:
-        return [
-            slot for slot in self._slots if start_time <= slot.start_time < end_time
-        ]
-
-    async def list_bookings(
-        self, *, start_time: datetime.datetime, end_time: datetime.datetime
-    ) -> list[dict]:
-        return [
-            b
-            for b in self._bookings
-            if start_time <= datetime.datetime.fromisoformat(b["start"]) < end_time
-        ]
 
 
 CAL_COM_EVENT_TYPE = "LiveKit Front-Desk"

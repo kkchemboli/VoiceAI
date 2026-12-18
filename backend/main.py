@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 import datetime
 import asyncio
-from services.calendar_api import Calendar, FakeCalendar, CalComCalendar
+from services.calendar_api import Calendar, CalComCalendar
 from services.celery_worker import app as celery_app
 from services.dispatch_signal import request_dispatch
 from services.whatsapp_service import send_ziper_whatsapp
@@ -180,9 +180,6 @@ if cal_api_key:
     calendar_service = CalComCalendar(
         api_key=cal_api_key, timezone=timezone, event_id=cal_event_id
     )
-elif settings.allow_fake_calendar:
-    logger.warning("CAL_API_KEY not configured; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
-    calendar_service = FakeCalendar(timezone=timezone)
 else:
     # Deferred failure: the API still boots (health/readiness report the
     # problem) instead of dying at import for every endpoint.
