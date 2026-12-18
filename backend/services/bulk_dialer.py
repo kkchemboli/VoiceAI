@@ -2,31 +2,80 @@ import asyncio
 import csv
 import io
 import logging
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 
 from core.outbound_lifecycle import CallStatus
 from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url
-from utils.normalizers import normalize_phone_e164
+from utils.normalizers import is_valid_indian_mobile, normalize_phone_e164
 
 logger = logging.getLogger("bulk-dialer")
+
+FETCH_TIMEOUT = aiohttp.ClientTimeout(total=60)
+
+
+def sheet_export_url(url: str) -> str:
+    """Convert any Google Sheets sharing/edit/view link to a CSV export URL.
+
+    Preserves the `gid` tab selector from query or fragment when present --
+    dropping it (the old string-split conversion) silently imported the
+    first tab. Published (`/d/e/.../pubhtml`) links convert to `pub?output=csv`.
+    Non-Sheets URLs are returned unchanged (the config endpoint pins the host).
+    """
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if "spreadsheets" not in parts or "d" not in parts:
+        return url
+    idx = parts.index("d")
+    rest = parts[idx + 1:]
+    if not rest:
+        return url
+
+    gid = (parse_qs(parsed.query).get("gid") or parse_qs(parsed.fragment).get("gid") or [None])[0]
+
+    if rest[0] == "e" and len(rest) >= 2:
+        # Published sheet: /spreadsheets/d/e/<pub-id>/pubhtml?... -> pub?output=csv
+        export = f"https://docs.google.com/spreadsheets/d/e/{rest[1]}/pub?output=csv"
+    else:
+        export = f"https://docs.google.com/spreadsheets/d/{rest[0]}/export?format=csv"
+    if gid:
+        export += f"&gid={gid}"
+    return export
+
+
+def _find_column(headers, candidates):
+    """Find a CSV column by candidate names: exact (normalized) match first,
+    then substring fallback scanning candidates in priority order, so e.g. a
+    real 'Phone' column beats an earlier 'Serial Number' column."""
+    if not headers:
+        return None
+    normalized = {}
+    for h in headers:
+        if h is None:
+            continue
+        key = h.strip().lstrip("\ufeff").strip().lower()
+        if key and key not in normalized:
+            normalized[key] = h
+    for cand in candidates:
+        if cand in normalized:
+            return normalized[cand]
+    for cand in candidates:
+        for key, original in normalized.items():
+            if cand in key:
+                return original
+    return None
 
 
 async def fetch_sheet_data(url):
     """
     Fetches the CSV data from the Google Sheet URL.
-    Handles automatic conversion from sharing link to export link.
+    Converts sharing/edit/view links to CSV export links first.
     """
-    if "docs.google.com/spreadsheets" in url and "/edit" in url:
-        logger.info("Auto-converting standard sharing link to CSV export link...")
-        url = url.split("/edit")[0] + "/export?format=csv"
-    elif "docs.google.com/spreadsheets" in url and "export?" not in url:
-        if not url.endswith("/"):
-            url += "/"
-        url += "export?format=csv"
+    url = sheet_export_url(url)
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=FETCH_TIMEOUT) as session:
         async with session.get(url) as resp:
             if resp.status == 200:
                 text = await resp.text()
@@ -75,18 +124,16 @@ async def run_bulk_dialer():
     reader = csv.DictReader(f)
 
     headers = reader.fieldnames
-    name_col = next((h for h in headers if "name" in h.lower()), None)
-    phone_col = next(
-        (
-            h
-            for h in headers
-            if "phone" in h.lower() or "number" in h.lower() or "contact" in h.lower()
-        ),
-        None,
+    if not headers:
+        logger.error("Fetched CSV has no header row; nothing to import.")
+        return []
+
+    name_col = _find_column(headers, ["name", "student name", "full name", "candidate"])
+    phone_col = _find_column(
+        headers,
+        ["phone", "mobile", "phone number", "mobile number", "contact number", "contact", "number"],
     )
-    course_col = next(
-        (h for h in headers if "course" in h.lower() or "interest" in h.lower()), None
-    )
+    course_col = _find_column(headers, ["course", "interest", "program", "programme"])
 
     if not phone_col:
         logger.error(f"Could not find a 'Phone' column in headers: {headers}")
@@ -104,10 +151,10 @@ async def run_bulk_dialer():
     leads = []
     failed_count = 0
     for row in reader:
-        name = row.get(name_col, "Student") if name_col else "Student"
+        name = str(row.get(name_col) or "Student").strip() or "Student" if name_col else "Student"
         raw_phone = row.get(phone_col)
         course = (
-            row.get(course_col, "our training programs")
+            str(row.get(course_col) or "our training programs").strip() or "our training programs"
             if course_col
             else "our training programs"
         )
@@ -116,7 +163,7 @@ async def run_bulk_dialer():
             continue
 
         phone = normalize_phone_e164(raw_phone)
-        if not phone:
+        if not is_valid_indian_mobile(phone):
             failed_count += 1
             logger.error(f"Skipped row with invalid phone number: {name} ({raw_phone})")
             continue
