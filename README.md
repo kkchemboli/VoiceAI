@@ -14,10 +14,11 @@ OpenTelemetry observability stack.
 - **Inbound & outbound calling** over LiveKit rooms, integrated with SIP trunks (Vobiz / Twilio / Telnyx).
 - **Durable outbound dialing** — calls are persisted in Supabase, claimed atomically by the
   `claim_outbound_calls` database RPC (`FOR UPDATE SKIP LOCKED`), and dispatched only inside the
-  calling window (08:00–20:00 IST).
+  configured calling window (`CALLING_WINDOW_START_HOUR`–`CALLING_WINDOW_END_HOUR` in `TZ`;
+  defaults 08:00–20:00 Asia/Kolkata).
 - **Campaign dialing from Google Sheets** — one-click sequential dialing of every lead in a sheet.
-- **Human-like conversation** — Sarvam AI (STT/TTS), OpenAI LLM, Silero VAD, dynamic language locking, audio stability patches.
-- **RAG knowledge engine** — answers grounded in local TXT/PDF files, Google Sheets, and a Supabase knowledge base.
+- **Human-like conversation** — Sarvam AI (STT/TTS), OpenAI LLM, Silero VAD, prompt-driven per-turn language mirroring (Hinglish/English), audio stability patches.
+- **RAG knowledge engine** — answers grounded in the Supabase knowledge base, retrieved per turn.
 - **Automatic call summaries** — delivered to Telegram, WhatsApp (admin + customer), and stored as call logs.
 - **Admin panel** — dashboard, call logs, knowledge base editor, calendar, agent prompt configuration, and outbound campaign controls.
 - **Observable by design** — OpenTelemetry metrics/logs go to Prometheus/Loki; complete voice-agent traces, including LLM and tool context, go to Langfuse.
@@ -66,12 +67,12 @@ sufficient, and the count-and-claim decision should move into one atomic databas
 ├── backend/
 │   ├── main.py                 # FastAPI control-plane application
 │   ├── agent.py                # LiveKit voice-agent worker (entrypoint)
-│   ├── core/                   # Config, observability, agent, router, autocut, state, patches
-│   ├── prompts/                # System prompts & greetings
-│   ├── rag/                    # RAG engine + intents
+│   ├── core/                   # Config, observability, agent, router, autocut, patches
+│   ├── prompts/                # System prompts & greetings (the prompt owns conversation behaviour)
+│   ├── rag/                    # RAG engine
 │   ├── services/               # Celery worker, bulk dialer, Vobiz outbound, calendar, Supabase, WhatsApp, runtime config
-│   ├── tools/                  # Calendar tools, call transfer functions
-│   ├── utils/                  # Phone normalizers, distributed lock, safe paths
+│   ├── tools/                  # Calendar tools, transfer & end-call functions
+│   ├── utils/                  # Phone normalizer, distributed lock, safe paths
 │   └── README.md               # Standalone voice-agent docs
 ├── frontend/                   # React + Vite admin panel
 ├── docs/                       # Design notes (not part of implementation)
@@ -103,9 +104,14 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `LIVEKIT_SIP_OUTBOUND_TRUNK_ID` / `LIVEKIT_SIP_ROOM` | Outbound SIP trunk and room prefix |
 | `OPENAI_API_KEY` / `OPENAI_LLM_MODEL` | Conversation LLM + RAG embeddings (default `gpt-4.1-mini`) |
 | `SARVAM_API_KEY` | Sarvam AI STT/TTS |
+| `SARVAM_STT_MODEL` / `SARVAM_TTS_MODEL` / `SARVAM_TTS_SPEAKER` / `SARVAM_TTS_PACE` | Voice models and voice (defaults `saaras:v3` / `bulbul:v3` / `roopa` / `1.05`) |
+| `LLM_TEMPERATURE` / `TTS_TEMPERATURE` | Conversation LLM / TTS temperatures (defaults `0.1` / `0.6`) |
+| `CALLING_WINDOW_START_HOUR` / `CALLING_WINDOW_END_HOUR` | Outbound dialling window in `TZ` (defaults 8–20) |
+| `ALLOW_FAKE_CALENDAR` | `true` only for local dev: without `CAL_API_KEY` the agent/API refuse to start instead of silently booking against a fake calendar |
 | `GROQ_API_KEY` / `GROQ_LLM_MODEL` | Groq STT/LLM (optional) |
 | `SUPABASE_URL` / `SUPABASE_KEY` | Durable storage and agent configuration |
-| `CAL_API_KEY` / `CAL_EVENT_ID` | Cal.com booking |
+| `CAL_API_KEY` / `CAL_EVENT_ID` | Cal.com booking (required unless `ALLOW_FAKE_CALENDAR=true`) |
+| `CAL_ATTENDEE_EMAIL_DOMAIN` | Domain for synthesized Cal.com attendee emails (default `example.com`) |
 | `GOOGLE_SHEET_URL` | Campaign lead sheet (runtime-configurable from the admin panel) |
 | `DEFAULT_TRANSFER_NUMBER` | Number used for warm transfers / admin WhatsApp summary / monitoring alerts |
 | `ZIPER_ACCESS_TOKEN` / `ZIPER_INSTANCE_ID` | Ziper.io WhatsApp: admin call summaries and monitoring alerts |
@@ -185,7 +191,9 @@ docker build -f Dockerfile.backend --target celery-worker -t ai-voice-agent-cele
    already in the queue is inserted into Supabase as a `pending` call.
 4. The dispatcher (`dispatch_pending_calls`) runs on events, not on a clock: when leads are
    added, when a dial ends without an answer, when a voice-agent job ends, and when a voice
-   agent starts. **Only between 08:00–20:00 IST** (outside it, it books one run for 08:00), it
+   agent starts. **Only inside the configured calling window** (`CALLING_WINDOW_START_HOUR`–
+   `CALLING_WINDOW_END_HOUR` in `TZ`; defaults 08:00–20:00 Asia/Kolkata; outside it, it books one
+   run for the next window opening), it
    counts free lines and asks the `claim_outbound_calls(p_limit)` database RPC for the next
    eligible calls. The RPC selects `pending`/`expired` rows ordered by `created_at` with
    `FOR UPDATE SKIP LOCKED`, marks them `queued` in one atomic statement, and returns only what
