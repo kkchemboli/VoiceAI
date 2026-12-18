@@ -161,12 +161,12 @@ cal_api_key = settings.cal_api_key
 
 from prompts import (
     DEFAULT_GREETING,
+    DEFAULT_OUTBOUND_GREETING,
     DEFAULT_SYSTEM_PROMPT,
     OUTBOUND_SYSTEM_PROMPT,
 )
 
 DEFAULT_PROMPT = DEFAULT_SYSTEM_PROMPT
-DEFAULT_OUTBOUND_GREETING = "Hi, am I speaking with [Name]?"
 DEFAULT_OUTBOUND_PROMPT = OUTBOUND_SYSTEM_PROMPT
 
 
@@ -177,8 +177,13 @@ if cal_api_key:
     calendar_service = CalComCalendar(
         api_key=cal_api_key, timezone=timezone, event_id=cal_event_id
     )
-else:
+elif settings.allow_fake_calendar:
+    logger.warning("CAL_API_KEY not configured; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
     calendar_service = FakeCalendar(timezone=timezone)
+else:
+    raise RuntimeError(
+        "CAL_API_KEY is not configured. Set it, or set ALLOW_FAKE_CALENDAR=true for local development."
+    )
 
 
 # Models and Schemas
@@ -225,7 +230,7 @@ async def relay_alerts(payload: dict = Body(...)):
     if not lines:
         return {"sent": 0}
     message = "\n\n".join(lines)[:ALERT_MESSAGE_MAX_CHARS]
-    if not await send_ziper_whatsapp(os.getenv("DEFAULT_TRANSFER_NUMBER"), message):
+    if not await send_ziper_whatsapp(settings.default_transfer_number, message):
         raise HTTPException(status_code=502, detail="WhatsApp alert not delivered")
     return {"sent": len(lines)}
 
@@ -464,32 +469,7 @@ async def update_config(config: ConfigUpdate):
 async def get_logs(page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500)):
     """Fetch call logs with pagination"""
     if not supabase:
-        # RETURN MOCK DATA FOR TESTING
-        mock = [
-            {
-                "id": "mock-1",
-                "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                "time": "10:30 AM",
-                "phone": "+919876543210",
-                "customer": "Rahul Sharma",
-                "summary": "Interested in MacBook repairing course. Asked about placement support.",
-                "duration": "4m 12s",
-                "status": "completed",
-                "transcript": "User: Hi, I want to know about MacBook repairing. Agent: Sure, we offer basic to advanced chip-level training..."
-            },
-            {
-                "id": "mock-2",
-                "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                "time": "02:15 PM",
-                "phone": "+918800554433",
-                "customer": "Priya Singh",
-                "summary": "Booked a demo class for Mobile Repairing. Confirmed for tomorrow.",
-                "duration": "6m 45s",
-                "status": "completed",
-                "transcript": "User: aapke yahan mobile repairing course hai? Agent: Haan bilkul, basic to advanced training milti hai..."
-            }
-        ]
-        return {"data": mock, "total": len(mock)}
+        return {"data": [], "total": 0}
 
     try:
         start = (page - 1) * page_size
@@ -538,19 +518,8 @@ async def get_appointments(year: int = None, month: int = None):
     end_time = (start_time + datetime.timedelta(days=32)).replace(day=1)
 
     if not cal_api_key:
-        # RETURN MOCK APPOINTMENTS IF CAL.COM IS NOT CONFIGURED
-        return [
-            {
-                "start": (datetime.datetime.now() + datetime.timedelta(days=1)).replace(hour=11, minute=0).isoformat() + "Z",
-                "attendee": {"name": "Test User 1", "phone": "+919999888877"},
-                "seats_booked": 1
-            },
-            {
-                "start": (datetime.datetime.now() + datetime.timedelta(days=2)).replace(hour=14, minute=30).isoformat() + "Z",
-                "attendee": {"name": "Test User 2", "phone": "+917766554433"},
-                "seats_booked": 1
-            }
-        ]
+        # FakeCalendar holds no bookings worth listing; never fabricate any.
+        return []
 
     try:
         bookings = await calendar_service.list_bookings(

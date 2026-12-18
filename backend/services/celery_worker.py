@@ -87,15 +87,15 @@ DIAL_TASK_EXPIRES_SECONDS = 120
 DISPATCH_LOCK = "dispatch:lock"
 DISPATCH_LOCK_TTL_SECONDS = 60  # far longer than a run; frees the lock if a worker dies holding it
 WINDOW_OPEN_KEY = "dispatch:window-open-scheduled"
-IST = pytz.timezone("Asia/Kolkata")
+IST = pytz.timezone(settings.timezone)
 
 supabase = get_supabase_client()
 
 
 def in_calling_window() -> bool:
-    """True while within the allowed calling window (08:00 - 20:00 IST)."""
-    now_ist = datetime.datetime.now(pytz.timezone('Asia/Kolkata'))
-    return 8 <= now_ist.hour < 20
+    """True while within the configured calling window (settings.timezone)."""
+    now_local = datetime.datetime.now(pytz.timezone(settings.timezone))
+    return settings.calling_window_start_hour <= now_local.hour < settings.calling_window_end_hour
 
 
 @app.task(bind=True)
@@ -241,7 +241,7 @@ def dispatch_pending_calls(self, follow_up=None, call_id=None):
 
             if not in_calling_window():
                 schedule_window_open()
-                logger.info("Outside of allowed calling window (08:00 - 20:00 IST). Skipping.")
+                logger.info("Outside of allowed calling window (%02d:00 - %02d:00 %s). Skipping.", settings.calling_window_start_hour, settings.calling_window_end_hour, settings.timezone)
                 return {"dispatched": 0}
 
             if not supabase:
@@ -362,9 +362,9 @@ def _dispatch_locked() -> dict:
 
 
 def schedule_window_open() -> None:
-    """Queue one dispatch for the next 08:00 IST; no event fires when the window opens."""
+    """Queue one dispatch for the next window opening; no event fires when the window opens."""
     now = datetime.datetime.now(IST)
-    opens = now.replace(hour=8, minute=0, second=5, microsecond=0)
+    opens = now.replace(hour=settings.calling_window_start_hour, minute=0, second=5, microsecond=0)
     if now >= opens:
         opens += datetime.timedelta(days=1)
     ttl = int((opens - now).total_seconds()) + 1
