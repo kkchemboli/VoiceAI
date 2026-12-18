@@ -1,22 +1,15 @@
-"""Failure taxonomy and retry arithmetic for outbound calls.
+"""Failure taxonomy for outbound calls.
 
 Three independent writers decide that a call failed -- the dial task, the voice
-agent, and the reaper -- and all three must agree on which failures are worth
-another attempt and how long to wait. That agreement lives here rather than in
-any one of them.
-
-The taxonomy replaces free-text error_message as the thing a retry decision is
-made from. error_message stays as the human-readable reason; failure_code is what
-code reads, so a wording change cannot silently turn a retryable failure into a
+agent, and the dispatcher sweep -- and all three must agree on the status and
+failure_code values they write. Those values are defined here (CallStatus /
+FailureCode) so a typo fails loudly instead of creating a status nothing reads.
+error_message stays as the human-readable reason; failure_code is what code
+reads, so a wording change cannot silently turn a retryable failure into a
 permanent one or the reverse.
 """
 
-import datetime
-import random
 from enum import StrEnum
-from typing import Callable, Optional
-
-from core.config import settings
 
 
 class CallStatus(StrEnum):
@@ -56,59 +49,3 @@ TERMINAL_STATUSES = frozenset(
     {CallStatus.SUCCESS, CallStatus.FAILED, CallStatus.CANCELLED}
 )
 
-
-def retry_delay_seconds(
-    attempt_count: int,
-    jitter: Optional[Callable[[float, float], float]] = None,
-) -> Optional[int]:
-    """Seconds to wait before the next dial, or None when the budget is spent.
-
-    `attempt_count` counts dials already made, not retries: the claim increments
-    it, so after the first failed dial it is 1 and the first backoff applies.
-    That keeps one budget across every writer -- a call reaped after two dials
-    has one attempt left regardless of who noticed.
-
-    The jitter is additive and one-sided. It exists to keep a campaign that
-    failed together from retrying together, not to change the operator's
-    configured minimum delay.
-    """
-    if attempt_count <= 0:
-        return None
-    if attempt_count >= settings.max_dial_attempts:
-        return None
-
-    backoffs = settings.retry_backoff_seconds
-    if not backoffs:
-        return None
-
-    # The last configured delay repeats if the budget is raised past the list.
-    delay = backoffs[min(attempt_count - 1, len(backoffs) - 1)]
-    jitter_seconds = settings.retry_jitter_seconds
-    if jitter_seconds > 0:
-        pick = jitter or random.uniform
-        delay += pick(0, jitter_seconds)
-    return int(delay)
-
-
-def next_attempt_at(
-    failure_code: str | FailureCode,
-    attempt_count: int,
-    now: Optional[datetime.datetime] = None,
-    jitter: Optional[Callable[[float, float], float]] = None,
-) -> Optional[str]:
-    """ISO timestamp for the next dial, or None when this failure is final.
-
-    Nothing here clamps the result into the calling window. The dispatcher is
-    already window-gated, so a retry that comes due at 21:00 simply waits in
-    "failed" until the window opens at 08:00 and is requeued by the first beat
-    after that. Moving the timestamp would lie about when the retry became due.
-    """
-    if failure_code not in RETRYABLE_FAILURE_CODES:
-        return None
-
-    delay = retry_delay_seconds(attempt_count, jitter=jitter)
-    if delay is None:
-        return None
-
-    base = now or datetime.datetime.now(datetime.timezone.utc)
-    return (base + datetime.timedelta(seconds=delay)).isoformat()
