@@ -16,6 +16,7 @@ import aiohttp
 from livekit.agents.utils import http_context
 
 from core.config import settings
+from utils.normalizers import _normalize_phone_e164 as _normalize_phone_number
 
 logger = logging.getLogger("cal.com.calendar")
 
@@ -26,23 +27,6 @@ def _tz_or_utc(timezone: str):
     except Exception:
         logger.warning("Unknown timezone %r; falling back to UTC for calendar slots.", timezone)
         return datetime.timezone.utc
-
-
-def _normalize_phone_number(phone_number: str) -> str:
-    """
-    Strictly normalizes to E.164. Ensuring the '+' prefix is always present.
-    Handles leading zero trunk prefix (e.g. 08652153375 -> +918652153375).
-    """
-    phone = str(phone_number).strip().replace(" ", "").replace("-", "")
-    if phone.startswith("+"):
-        return phone
-    if phone.startswith("0"):
-        phone = phone[1:]
-    if phone.startswith("91") and len(phone) >= 12:
-        return "+" + phone
-    if len(phone) == 10:
-        return "+91" + phone
-    return "+" + phone if phone else ""
 
 
 class SlotUnavailableError(Exception):
@@ -231,7 +215,8 @@ class CalComCalendar(Calendar):
         phone_number: str = "",
     ) -> str:
         start_time = start_time.astimezone(datetime.timezone.utc)
-        normalized_phone = _normalize_phone_number(phone_number)
+        _clean = _normalize_phone_number(phone_number)
+        normalized_phone = f"+{_clean}" if _clean else ""
 
         payload = {
             "start": start_time.isoformat(),

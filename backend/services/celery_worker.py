@@ -10,6 +10,7 @@ from services.supabase_client import get_supabase_client
 from services.bulk_dialer import run_bulk_dialer
 from services.vobiz_outbound import DialFailedError, NoAgentAvailableError, NotDialedError, make_outbound_call
 from core.config import settings
+from core.outbound_lifecycle import CallStatus
 from core.observability import (
     attach_otel_context,
     celery_task_headers,
@@ -147,7 +148,7 @@ def record_inflight_gauges() -> None:
         response = (
             supabase.table("outbound_calls")
             .select("id, created_at, dialed_at")
-            .in_("status", ["calling", "answered"])
+            .in_("status", [CallStatus.CALLING, CallStatus.ANSWERED])
             .execute()
         )
     except Exception as error:
@@ -193,7 +194,7 @@ def expire_stale_queued() -> int:
     ).isoformat()
     expired = (
         supabase.table("outbound_calls")
-        .update({"status": "pending"})
+        .update({"status": CallStatus.PENDING})
         .eq("status", "queued")
         .lt("queued_at", cutoff)
         .execute()
@@ -211,7 +212,7 @@ def count_lines_in_use() -> int:
         return (now - datetime.timedelta(seconds=seconds)).isoformat()
 
     ringing = (
-        supabase.table("outbound_calls").select("id").eq("status", "calling")
+        supabase.table("outbound_calls").select("id").eq("status", CallStatus.CALLING)
         .gt("dialed_at", since(settings.outbound_ringing_timeout_seconds + 60)).execute()
     ).data or []
     live = (
@@ -295,7 +296,7 @@ def _claim_outbound_calls(room: int) -> list:
         rows = (
             supabase.table("outbound_calls")
             .select("id")
-            .in_("status", ["pending", "expired"])
+            .in_("status", [CallStatus.PENDING, CallStatus.EXPIRED])
             .order("created_at")
             .limit(room)
             .execute()
@@ -306,7 +307,7 @@ def _claim_outbound_calls(room: int) -> list:
                 supabase.table("outbound_calls")
                 .update({"status": "queued", "queued_at": utc_now()})
                 .eq("id", row["id"])
-                .in_("status", ["pending", "expired"])
+                .in_("status", [CallStatus.PENDING, CallStatus.EXPIRED])
                 .execute()
             ).data or []
             if won:
@@ -318,7 +319,7 @@ def _dispatch_locked() -> dict:
     """Count free lines and claim that many rows. Caller holds DISPATCH_LOCK."""
     try:
         expire_stale_queued()
-        pending_count = _count_rows(statuses=["pending", "expired"])
+        pending_count = _count_rows(statuses=[CallStatus.PENDING, CallStatus.EXPIRED])
         queued_count = _count_rows(status="queued")
         # A worker that crashes mid-burst leaves rows stuck in "pending".
         # This is THE backlog signal for the "last call" debuggability
@@ -395,7 +396,7 @@ def process_outbound_call(self, call_id: str):
 
     if not in_calling_window():
         # Hand it back; the dispatch below sees the closed window and books the 08:00 run.
-        supabase.table("outbound_calls").update({"status": "pending"}).eq("id", call_id).eq("status", "queued").execute()
+        supabase.table("outbound_calls").update({"status": CallStatus.PENDING}).eq("id", call_id).eq("status", CallStatus.QUEUED).execute()
         dispatch_pending_calls.delay()
         logger.info("Outside calling window, deferring (call_id=%s)", call_id)
         return {"status": "deferred", "call_id": call_id}
@@ -420,7 +421,7 @@ def process_outbound_call(self, call_id: str):
     try:
         claimed = (
             supabase.table("outbound_calls")
-            .update({"status": "calling", "dialed_at": utc_now()})
+            .update({"status": CallStatus.CALLING, "dialed_at": utc_now()})
             .eq("id", call_id)
             .eq("status", "queued")
             .execute()
@@ -452,18 +453,18 @@ def process_outbound_call(self, call_id: str):
                 except NoAgentAvailableError as error:
                     # Every agent is full and the number never rang: back to the dispatcher, no retry used.
                     supabase.table("outbound_calls").update(
-                        {"status": "pending", "dialed_at": None}
-                    ).eq("id", call_id).eq("status", "calling").execute()
+                        {"status": CallStatus.PENDING, "dialed_at": None}
+                    ).eq("id", call_id).eq("status", CallStatus.CALLING).execute()
                     logger.info("No agent free, call returned to pending (call_id=%s): %s", call_id, error)
                     return {"status": "no_agent", "call_id": call_id}
                 except NotDialedError as error:
                     out_of_retries = self.request.retries >= self.max_retries
                     # Hand the row back to the retry that Celery is about to schedule.
                     supabase.table("outbound_calls").update(
-                        {"status": "failed", "error_message": str(error)}
+                        {"status": CallStatus.FAILED, "error_message": str(error)}
                         if out_of_retries
                         else {"status": "queued", "dialed_at": None}
-                    ).eq("id", call_id).eq("status", "calling").execute()
+                    ).eq("id", call_id).eq("status", CallStatus.CALLING).execute()
                     metrics.increment("voice_calls_error_total")
                     logger.warning("Outbound call not dialled (call_id=%s): %s", call_id, error)
                     if out_of_retries:
@@ -484,7 +485,7 @@ def process_outbound_call(self, call_id: str):
                 except Exception as error:
                     # Unknown failure after the claim: the phone may have rung, so never retry.
                     supabase.table("outbound_calls").update(
-                        {"status": "failed", "error_message": str(error), "ended_at": utc_now()}
+                        {"status": CallStatus.FAILED, "error_message": str(error), "ended_at": utc_now()}
                     ).eq("id", call_id).execute()
                     metrics.increment("voice_calls_error_total")
                     logger.exception("Outbound call failed (call_id=%s, task_id=%s)", call_id, self.request.id)
@@ -495,7 +496,7 @@ def process_outbound_call(self, call_id: str):
             # Guarded: on a very short call the agent may already have written the final result.
             supabase.table("outbound_calls").update(
                 {"status": "answered", "sip_status": "200", "answered_at": utc_now()}
-            ).eq("id", call_id).eq("status", "calling").execute()
+            ).eq("id", call_id).eq("status", CallStatus.CALLING).execute()
             # The agent wakes the dispatcher when the call ends. If the agent dies first, nothing
             # does; by this time the call is past its LiveKit limit and no longer counts as a line in use.
             dispatch_pending_calls.apply_async(

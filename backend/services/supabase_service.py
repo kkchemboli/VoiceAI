@@ -1,6 +1,7 @@
 import datetime
 import logging
 
+from core.outbound_lifecycle import CallStatus
 from prompts.inbound_prompt import DEFAULT_SYSTEM_PROMPT, DEFAULT_GREETING
 from services.supabase_client import execute_query, get_supabase_client
 
@@ -106,7 +107,7 @@ async def record_outbound_call_result(call_id: str) -> None:
 
     await execute_query(
         sb.table("outbound_calls")
-        .update({"status": "success", "ended_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        .update({"status": CallStatus.SUCCESS, "ended_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
         .eq("id", call_id)
-        .in_("status", ["calling", "answered"])
+        .in_("status", [CallStatus.CALLING, CallStatus.ANSWERED])
     )

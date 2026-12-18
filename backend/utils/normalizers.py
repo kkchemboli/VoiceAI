@@ -115,9 +115,13 @@ def format_digits_english(digits: str) -> str:
 
 def _normalize_phone_e164(phone_str):
     """
+    The single canonical phone normalizer for the whole codebase.
+
     Normalize an Indian phone number to E.164-like format without '+'.
     Handles: '+91XXXXXXXXXX', '0XXXXXXXXXX', '91XXXXXXXXXX', 'XXXXXXXXXX',
-    and outbound SIP identities with UUID suffix.
+    and outbound SIP identities with UUID suffix. Structurally unrecognized
+    input is returned cleaned (no invented country code); use
+    is_valid_indian_mobile where a booking-grade check is required.
     """
     if not phone_str:
         return None
@@ -134,11 +138,21 @@ def _normalize_phone_e164(phone_str):
     if clean.startswith("91") and len(clean) == 12:
         return clean
 
-    if len(clean) == 10 and clean[0] in "56789":
+    if len(clean) == 10 and clean.isdigit():
         return "91" + clean
 
     logger.warning(f"Could not normalize phone number: {phone_str} -> {clean}")
     return clean
+
+
+def is_valid_indian_mobile(normalized: str | None) -> bool:
+    """True for a normalized 10-digit Indian mobile (starts 5-9)."""
+    if not normalized:
+        return False
+    digits = str(normalized).lstrip("+")
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    return len(digits) == 10 and digits.isdigit() and digits[0] in "56789"
 
 
 normalize_phone_e164 = _normalize_phone_e164
