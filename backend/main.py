@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 import datetime
 import asyncio
-from services.calendar_api import Calendar, FakeCalendar, CalComCalendar
+from services.calendar_api import Calendar, CalComCalendar
 from services.celery_worker import app as celery_app
 from services.dispatch_signal import request_dispatch
 from services.whatsapp_service import send_ziper_whatsapp
@@ -174,17 +174,11 @@ DEFAULT_OUTBOUND_PROMPT = OUTBOUND_SYSTEM_PROMPT
 cal_api_key = settings.cal_api_key
 cal_event_id = settings.cal_event_id
 
-if cal_api_key:
-    calendar_service = CalComCalendar(
-        api_key=cal_api_key, timezone=timezone, event_id=cal_event_id
-    )
-elif settings.allow_fake_calendar:
-    logger.warning("CAL_API_KEY not configured; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
-    calendar_service = FakeCalendar(timezone=timezone)
-else:
-    raise RuntimeError(
-        "CAL_API_KEY is not configured. Set it, or set ALLOW_FAKE_CALENDAR=true for local development."
-    )
+if not cal_api_key:
+    raise RuntimeError("CAL_API_KEY is not configured. Set it in the deployment environment.")
+calendar_service = CalComCalendar(
+    api_key=cal_api_key, timezone=timezone, event_id=cal_event_id
+)
 
 
 # Models and Schemas
@@ -517,10 +511,6 @@ async def get_appointments(year: int = None, month: int = None):
 
     start_time = target_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     end_time = (start_time + datetime.timedelta(days=32)).replace(day=1)
-
-    if not cal_api_key:
-        # FakeCalendar holds no bookings worth listing; never fabricate any.
-        return []
 
     try:
         bookings = await calendar_service.list_bookings(
