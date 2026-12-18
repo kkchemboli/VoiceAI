@@ -26,6 +26,12 @@ class CallStatus(StrEnum):
     SUCCESS = "success"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    # Terminal SIP dial outcomes, written to status by the dial task via
+    # DialFailedError (see SIP_STATUS_MAP in vobiz_outbound).
+    BUSY = "busy"
+    NO_ANSWER = "no_answer"
+    DECLINED = "declined"
+    INVALID_NUMBER = "invalid_number"
 
 
 class FailureCode(StrEnum):

@@ -199,7 +199,7 @@ def expire_stale_queued() -> int:
     expired = (
         supabase.table("outbound_calls")
         .update({"status": CallStatus.PENDING})
-        .eq("status", "queued")
+        .eq("status", CallStatus.QUEUED)
         .lt("queued_at", cutoff)
         .execute()
     ).data or []
@@ -220,7 +220,7 @@ def count_lines_in_use() -> int:
         .gt("dialed_at", since(settings.outbound_ringing_timeout_seconds + 60)).execute()
     ).data or []
     live = (
-        supabase.table("outbound_calls").select("id").eq("status", "answered")
+        supabase.table("outbound_calls").select("id").eq("status", CallStatus.ANSWERED)
         .gt("answered_at", since(settings.outbound_max_call_seconds + 60)).execute()
     ).data or []
     return len(ringing) + len(live)
@@ -255,7 +255,7 @@ def dispatch_pending_calls(self, follow_up=None, call_id=None):
 
             if follow_up == "answered":
                 row = supabase.table("outbound_calls").select("status").eq("id", call_id).execute().data
-                if not row or row[0]["status"] != "answered":
+                if not row or row[0]["status"] != CallStatus.ANSWERED:
                     return {"dispatched": 0}  # the agent reported the end, and its event already dispatched
 
             lock_token = wait_for_lock(redis_client, DISPATCH_LOCK, DISPATCH_LOCK_TTL_SECONDS, wait_seconds=30)
@@ -309,7 +309,7 @@ def _claim_outbound_calls(room: int) -> list:
         for row in rows:
             won = (
                 supabase.table("outbound_calls")
-                .update({"status": "queued", "queued_at": utc_now()})
+                .update({"status": CallStatus.QUEUED, "queued_at": utc_now()})
                 .eq("id", row["id"])
                 .in_("status", [CallStatus.PENDING, CallStatus.EXPIRED])
                 .execute()
@@ -324,7 +324,7 @@ def _dispatch_locked() -> dict:
     try:
         expire_stale_queued()
         pending_count = _count_rows(statuses=[CallStatus.PENDING, CallStatus.EXPIRED])
-        queued_count = _count_rows(status="queued")
+        queued_count = _count_rows(status=CallStatus.QUEUED)
         # A worker that crashes mid-burst leaves rows stuck in "pending".
         # This is THE backlog signal for the "last call" debuggability
         # guarantee — gauge what the dispatcher actually sees on each
@@ -414,7 +414,7 @@ def process_outbound_call(self, call_id: str):
         return {"status": "missing", "call_id": call_id}
 
     record = response.data[0]
-    if record.get("status") != "queued":
+    if record.get("status") != CallStatus.QUEUED:
         logger.info(
             "Skipping outbound call that is no longer queued (call_id=%s, status=%s)",
             call_id,
@@ -427,7 +427,7 @@ def process_outbound_call(self, call_id: str):
             supabase.table("outbound_calls")
             .update({"status": CallStatus.CALLING, "dialed_at": utc_now()})
             .eq("id", call_id)
-            .eq("status", "queued")
+            .eq("status", CallStatus.QUEUED)
             .execute()
         )
     except Exception as error:
@@ -467,7 +467,7 @@ def process_outbound_call(self, call_id: str):
                     supabase.table("outbound_calls").update(
                         {"status": CallStatus.FAILED, "error_message": str(error)}
                         if out_of_retries
-                        else {"status": "queued", "dialed_at": None}
+                        else {"status": CallStatus.QUEUED, "dialed_at": None}
                     ).eq("id", call_id).eq("status", CallStatus.CALLING).execute()
                     metrics.increment("voice_calls_error_total")
                     logger.warning("Outbound call not dialled (call_id=%s): %s", call_id, error)
@@ -499,7 +499,7 @@ def process_outbound_call(self, call_id: str):
                     span.set_attribute("celery.task.status", "answered")
             # Guarded: on a very short call the agent may already have written the final result.
             supabase.table("outbound_calls").update(
-                {"status": "answered", "sip_status": "200", "answered_at": utc_now()}
+                {"status": CallStatus.ANSWERED, "sip_status": "200", "answered_at": utc_now()}
             ).eq("id", call_id).eq("status", CallStatus.CALLING).execute()
             # The agent wakes the dispatcher when the call ends. If the agent dies first, nothing
             # does; by this time the call is past its LiveKit limit and no longer counts as a line in use.
@@ -508,6 +508,6 @@ def process_outbound_call(self, call_id: str):
                 countdown=settings.outbound_max_call_seconds + 65,
             )
             logger.info("Outbound call answered (call_id=%s, task_id=%s)", call_id, self.request.id)
-            return {"status": "answered", "call_id": call_id}
+            return {"status": CallStatus.ANSWERED, "call_id": call_id}
     finally:
         detach_otel_context(token)
