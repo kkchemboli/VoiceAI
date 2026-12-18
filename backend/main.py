@@ -15,7 +15,9 @@ from services.dispatch_signal import request_dispatch
 from services.whatsapp_service import send_ziper_whatsapp
 from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url, set_sheet_url
+from services.bulk_dialer import fetch_sheet_data
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
+from utils.normalizers import normalize_phone_e164
 from core.config import settings
 from core.outbound_lifecycle import CallStatus
 from core.observability import (
@@ -244,7 +246,7 @@ async def trigger_outbound_call(request: CallRequest):
     try:
         response = await execute_query(
             supabase.table("outbound_calls").insert({
-                "phone_number": request.phone_number,
+                "phone_number": normalize_phone_e164(request.phone_number),
                 "status": CallStatus.PENDING,
             })
         )
@@ -267,7 +269,7 @@ async def trigger_batch_calls(request: BatchCallRequest):
         for phone in request.phone_numbers:
             response = await execute_query(
                 supabase.table("outbound_calls").insert({
-                    "phone_number": phone,
+                    "phone_number": normalize_phone_e164(phone),
                     "status": CallStatus.PENDING,
                 })
             )
@@ -326,12 +328,23 @@ async def trigger_bulk_dialer():
 
 @app.post("/api/config/sheet-url")
 async def update_sheet_url(update: SheetUrlUpdate):
-    """Save the GOOGLE_SHEET_URL to runtime config (never mutates .env)."""
+    """Save the GOOGLE_SHEET_URL to runtime config (never mutates .env).
+
+    Validates by actually fetching the CSV export once, so a bad link or a
+    sheet that is not shared publicly fails here with a usable message
+    instead of later, inside the Celery import task.
+    """
     url = update.url.strip()
     if not url.startswith("https://docs.google.com/spreadsheets/"):
         raise HTTPException(
             status_code=400,
             detail="Only Google Sheets URLs are allowed (https://docs.google.com/spreadsheets/...).",
+        )
+
+    if not await fetch_sheet_data(url):
+        raise HTTPException(
+            status_code=400,
+            detail="Could not fetch CSV from that Sheet URL. Check the link and that the sheet is shared as 'Anyone with the link can view' (or published to the web).",
         )
 
     await set_sheet_url(url)
