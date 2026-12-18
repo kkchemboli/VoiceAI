@@ -5,6 +5,7 @@ import logging
 
 import aiohttp
 
+from core.outbound_lifecycle import CallStatus
 from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url
 from utils.normalizers import normalize_phone_e164
@@ -142,7 +143,7 @@ async def run_bulk_dialer():
                         "name": name,
                         "course": course,
                         "phone_number": phone,
-                        "status": "pending",
+                        "status": CallStatus.PENDING,
                     }
                 )
             )

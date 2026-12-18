@@ -10,6 +10,7 @@ from google.protobuf.duration_pb2 import Duration
 from livekit import api
 
 from core.config import settings
+from utils.normalizers import _normalize_phone_e164
 
 from core.observability import current_traceparent, set_correlation
 
@@ -96,13 +97,7 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
             "LIVEKIT_API_SECRET, and LIVEKIT_SIP_OUTBOUND_TRUNK_ID."
         )
 
-    destination_number = destination_number.strip().replace(" ", "").replace("-", "")
-    
-    if len(destination_number) == 10 and destination_number.isdigit():
-        logger.info("Smart formatting applied for 10-digit destination")
-        destination_number = '+91' + destination_number
-    elif not destination_number.startswith('+'):
-        destination_number = '+' + destination_number
+    destination_number = "+" + _normalize_phone_e164(destination_number)
 
     base_room = settings.livekit_sip_room
     room_name = f"{base_room}-{uuid.uuid4().hex[:6]}"

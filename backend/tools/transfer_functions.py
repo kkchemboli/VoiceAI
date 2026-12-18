@@ -6,6 +6,7 @@ from livekit import agents, api
 from livekit.agents import llm
 from core.config import settings
 from core.observability import mark_current_span_error
+from utils.normalizers import _normalize_phone_e164
 
 logger = logging.getLogger("call-transfer")
 
@@ -49,11 +50,9 @@ class TransferFunctions(llm.ToolContext):
             elif destination.isdigit():
                 destination = f"tel:+{destination}"
             else:
-                cleaned = "".join(c for c in destination if c.isdigit() or c == "+")
+                cleaned = _normalize_phone_e164(destination)
                 if cleaned:
-                    if not cleaned.startswith("+"):
-                        cleaned = f"+{cleaned}"
-                    destination = f"tel:{cleaned}"
+                    destination = f"tel:+{cleaned.lstrip('+')}"
                 else:
                     destination = settings.default_transfer_number
                     if destination and not destination.startswith("tel:"):

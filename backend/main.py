@@ -17,6 +17,7 @@ from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url, set_sheet_url
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
 from core.config import settings
+from core.outbound_lifecycle import CallStatus
 from core.observability import (
     celery_task_headers,
     configure_logging,
@@ -244,7 +245,7 @@ async def trigger_outbound_call(request: CallRequest):
         response = await execute_query(
             supabase.table("outbound_calls").insert({
                 "phone_number": request.phone_number,
-                "status": "pending",
+                "status": CallStatus.PENDING,
             })
         )
         call_record_id = response.data[0]["id"]
@@ -267,7 +268,7 @@ async def trigger_batch_calls(request: BatchCallRequest):
             response = await execute_query(
                 supabase.table("outbound_calls").insert({
                     "phone_number": phone,
-                    "status": "pending",
+                    "status": CallStatus.PENDING,
                 })
             )
             call_ids.append(response.data[0]["id"])
