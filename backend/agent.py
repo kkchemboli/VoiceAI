@@ -45,7 +45,7 @@ from core.observability import (
 # Core, Prompts, Services, Tools, Utils Imports
 from core.patches import apply_audio_patches
 from core.agent import InstituteVoiceAgent
-from core.autocut import is_closing_assistant_message, hang_up_call, autocut_monitor
+from core.autocut import hang_up_call, autocut_monitor
 from core.livekit_rooms import delete_room
 from prompts import DEFAULT_GREETING, DEFAULT_OUTBOUND_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
 from services import (
@@ -286,8 +286,6 @@ async def entrypoint(ctx: JobContext):
     # for the summary instead).
     user_phone = str(job_meta.get("phoneNumber") or "Unknown")
 
-    fnc_ctx = TransferFunctions(ctx, user_phone)
-
     AUTOCUT_TIMEOUT = 60
     last_user_speech_time = [time.monotonic()]
     autocut_triggered = [False]
@@ -299,10 +297,13 @@ async def entrypoint(ctx: JobContext):
         last_user_speech_time[0] = time.monotonic()
         logger.info(f"AUTOCUT: timer reset due to {reason}.")
 
-    async def close_after_assistant_closing():
-        await asyncio.sleep(0.5)
+    async def request_end_call():
+        # Invoked by the LLM's end_call tool after its goodbye. `session` is
+        # assigned further below; the closure resolves it at call time.
         if ctx.room.isconnected():
-            await hang_up_call(ctx, session, autocut_triggered, "assistant closing detected")
+            await hang_up_call(ctx, session, autocut_triggered, "assistant ended the call")
+
+    fnc_ctx = TransferFunctions(ctx, user_phone, on_end_call=request_end_call)
 
     agent = InstituteVoiceAgent(
         instructions=initial_ctx.messages()[0].text_content,
@@ -340,10 +341,6 @@ async def entrypoint(ctx: JobContext):
             logger.info(f"Agent (LLM) says: {transcript}")
             agent_is_speaking[0] = False
             reset_autocut_timer("assistant response finished")
-
-            if is_closing_assistant_message(transcript):
-                logger.info("AUTOCUT: Exact assistant closing phrase detected.")
-                asyncio.create_task(close_after_assistant_closing())
 
     @session.on("agent_state_changed")
     def on_agent_state_changed(event: AgentStateChangedEvent):
