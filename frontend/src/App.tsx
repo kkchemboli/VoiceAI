@@ -6,6 +6,7 @@ import { KnowledgeBaseView } from './components/KnowledgeBaseView';
 import { CalendarView } from './components/Calendar';
 import { CallLogsView } from './components/CallLogsView';
 import { OutboundView } from './components/Outbound/OutboundView';
+import { API_BASE } from './services/outboundService';
 
 type View = 'dashboard' | 'agents' | 'knowledge' | 'calendar' | 'logs' | 'outbound';
 
@@ -31,7 +32,6 @@ interface Appointment {
 }
 
 function App() {
-  const API_BASE = import.meta.env.VITE_API_URL || '';
   const [currentView, setCurrentView] = useState<View>('dashboard');
   
   // Inbound State

@@ -1,4 +1,4 @@
-const API_BASE = import.meta.env.VITE_API_URL || '';
+export const API_BASE = import.meta.env.VITE_API_URL || '';
 
 export interface QueueItem {
   id: string;
@@ -112,25 +112,12 @@ export const outboundService = {
     try {
       const response = await fetch(`${API_BASE}/api/outbound/queue`);
       if (!response.ok) {
-        // Fallback for development if endpoint doesn't exist yet
-        return this.getMockQueue();
+        return [];
       }
       return await response.json();
     } catch (error) {
-      console.warn('Queue API error, using mock data:', error);
-      return this.getMockQueue();
+      console.warn('Queue API error:', error);
+      return [];
     }
-  },
-
-  /**
-   * Mock data for development and demonstration.
-   */
-  getMockQueue(): QueueItem[] {
-    return [
-      { id: '1', phone: '+919988776655', status: 'success', timestamp: new Date(Date.now() - 3600000).toISOString() },
-      { id: '2', phone: '+917766554433', status: 'failed', timestamp: new Date(Date.now() - 1800000).toISOString(), error: 'No Answer' },
-      { id: '3', phone: '+918877665544', status: 'calling', timestamp: new Date(Date.now() - 60000).toISOString() },
-      { id: '4', phone: '+916655443322', status: 'pending', timestamp: new Date().toISOString() },
-    ];
   }
 };
