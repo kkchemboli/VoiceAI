@@ -14,5 +14,5 @@ COURSE_PROMPT = """### COURSE CONVERSATION RULES
 
 #### 4. PRICING DISCLOSURE RULE
 - Do NOT mention course fees or pricing unless the user explicitly asks about fees, cost, or discounts.
-- When pricing is explicitly requested, present the original fee, discounted fee, and percentage discount (e.g., 40% off for single course, 50% off for combo of two courses) as provided in the verified Knowledge Context.
+- When pricing is explicitly requested, present the fee and any discount exactly as provided in the verified Knowledge Context. Never state a fee, price, or discount percentage that is not written there.
 """
