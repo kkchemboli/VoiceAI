@@ -4,6 +4,7 @@ from typing import Annotated, Optional
 
 from livekit import agents, api
 from livekit.agents import llm
+from core.config import settings
 from core.observability import mark_current_span_error
 
 logger = logging.getLogger("call-transfer")
@@ -31,7 +32,7 @@ class TransferFunctions(llm.ToolContext):
         logger.info(f"AI requested transfer to: {destination}")
 
         if destination is None or not str(destination).strip():
-            destination = os.getenv("DEFAULT_TRANSFER_NUMBER")
+            destination = settings.default_transfer_number
             if not destination:
                 mark_current_span_error(
                     "No default transfer destination configured",
@@ -54,7 +55,7 @@ class TransferFunctions(llm.ToolContext):
                         cleaned = f"+{cleaned}"
                     destination = f"tel:{cleaned}"
                 else:
-                    destination = os.getenv("DEFAULT_TRANSFER_NUMBER")
+                    destination = settings.default_transfer_number
                     if destination and not destination.startswith("tel:"):
                         destination = f"tel:{destination}" if destination.startswith("+") else f"tel:+{destination}"
                     if not destination:
@@ -95,9 +96,9 @@ class TransferFunctions(llm.ToolContext):
         try:
             logger.info(f"Transferring {participant_identity} to {destination}")
             lkapi = api.LiveKitAPI(
-                os.getenv("LIVEKIT_URL"),
-                os.getenv("LIVEKIT_API_KEY"),
-                os.getenv("LIVEKIT_API_SECRET")
+                settings.livekit_url,
+                settings.livekit_api_key,
+                settings.livekit_api_secret
             )
             try:
                 await lkapi.sip.transfer_sip_participant(

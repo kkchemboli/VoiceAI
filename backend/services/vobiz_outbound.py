@@ -85,10 +85,10 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     Raises NotDialedError when nothing was sent to the carrier, DialFailedError when
     the call was dialled but not answered. The agent records how the call ends.
     """
-    url = os.getenv("LIVEKIT_URL")
-    api_key = os.getenv("LIVEKIT_API_KEY")
-    api_secret = os.getenv("LIVEKIT_API_SECRET")
-    trunk_id = os.getenv("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
+    url = settings.livekit_url
+    api_key = settings.livekit_api_key
+    api_secret = settings.livekit_api_secret
+    trunk_id = settings.livekit_sip_outbound_trunk_id
 
     if not all([url, api_key, api_secret, trunk_id]):
         raise RuntimeError(
@@ -104,7 +104,7 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     elif not destination_number.startswith('+'):
         destination_number = '+' + destination_number
 
-    base_room = os.getenv("LIVEKIT_SIP_ROOM", "outbound-call")
+    base_room = settings.livekit_sip_room
     room_name = f"{base_room}-{uuid.uuid4().hex[:6]}"
 
     lkapi = api.LiveKitAPI(url, api_key, api_secret)

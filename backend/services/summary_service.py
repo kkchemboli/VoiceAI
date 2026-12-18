@@ -1,12 +1,10 @@
 import datetime
 import logging
-import os
 import aiohttp
 
-logger = logging.getLogger("voice-agent")
+from core.config import settings
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GROQ_LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+logger = logging.getLogger("voice-agent")
 
 
 async def generate_call_summary(chat_messages, user_phone=None, booking_info=None):
@@ -30,11 +28,11 @@ async def generate_call_summary(chat_messages, user_phone=None, booking_info=Non
     current_time = datetime.datetime.now().strftime("%I:%M %p, %d %b %Y")
 
     async with aiohttp.ClientSession() as session:
-        if GROQ_API_KEY:
+        if settings.groq_api_key:
             try:
-                headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+                headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
                 payload = {
-                    "model": GROQ_LLM_MODEL,
+                    "model": settings.groq_llm_model,
                     "messages": [
                         {
                             "role": "system",
