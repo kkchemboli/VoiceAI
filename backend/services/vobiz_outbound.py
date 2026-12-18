@@ -118,6 +118,8 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     metadata_obj: dict = {
         "recipientName": recipient_name,
         "targetCourse": target_course,
+        "direction": "outbound",
+        "phoneNumber": destination_number,
     }
     if call_id:
         metadata_obj["callId"] = str(call_id)

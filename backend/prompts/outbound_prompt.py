@@ -31,7 +31,6 @@ def format_outbound_prompt(
     base_prompt: str,
     recipient_name: str,
     target_course: str,
-    is_generic_name: bool = False,
 ) -> str:
     """Format and inject recipient metadata into the outbound system prompt."""
     prompt = base_prompt.replace("[Name]", recipient_name).replace("[Course]", target_course)
