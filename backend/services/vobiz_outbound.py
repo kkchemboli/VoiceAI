@@ -10,6 +10,7 @@ from google.protobuf.duration_pb2 import Duration
 from livekit import api
 
 from core.config import settings
+from core.outbound_lifecycle import CallStatus
 from utils.normalizers import _normalize_phone_e164
 
 from core.observability import current_traceparent, set_correlation
@@ -21,10 +22,10 @@ load_dotenv()
 
 # SIP final response code -> outbound_calls.status. Anything unlisted is "failed".
 SIP_STATUS_MAP = {
-    "486": "busy", "600": "busy",
-    "408": "no_answer", "480": "no_answer", "487": "no_answer",
-    "603": "declined",
-    "404": "invalid_number", "484": "invalid_number", "604": "invalid_number",
+    "486": CallStatus.BUSY, "600": CallStatus.BUSY,
+    "408": CallStatus.NO_ANSWER, "480": CallStatus.NO_ANSWER, "487": CallStatus.NO_ANSWER,
+    "603": CallStatus.DECLINED,
+    "404": CallStatus.INVALID_NUMBER, "484": CallStatus.INVALID_NUMBER, "604": CallStatus.INVALID_NUMBER,
 }
 
 
@@ -76,7 +77,7 @@ def dial_failure(error: Exception) -> DialFailedError:
     sip_status = None
     if isinstance(error, api.TwirpError):
         sip_status = error.metadata.get("sip_status_code")
-    return DialFailedError(SIP_STATUS_MAP.get(sip_status or "", "failed"), sip_status, str(error))
+    return DialFailedError(SIP_STATUS_MAP.get(sip_status or "", CallStatus.FAILED), sip_status, str(error))
 
 
 async def make_outbound_call(destination_number, recipient_name="Student", target_course="our technical programs", call_id=None):
