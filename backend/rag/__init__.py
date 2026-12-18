@@ -1,4 +1,4 @@
-"""RAG package providing vector search and intent classification."""
+"""RAG package providing vector search over the knowledge base."""
 from .rag_engine import (
     RAGEngine,
     RetrievalResult,
@@ -6,7 +6,6 @@ from .rag_engine import (
     KnowledgeDoc,
     KnowledgeIndex,
 )
-from .intents import is_question_turn, classify_intent
 
 __all__ = [
     "RAGEngine",
@@ -14,6 +13,4 @@ __all__ = [
     "KnowledgeChunker",
     "KnowledgeDoc",
     "KnowledgeIndex",
-    "is_question_turn",
-    "classify_intent",
 ]

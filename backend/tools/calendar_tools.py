@@ -15,7 +15,6 @@ def create_calendar_tools(
     slots_map: dict,
     slots_normalized: dict,
     booking_info: dict,
-    agent_state=None,
 ):
     """Factory function creating scoped LLM function tools for calendar slot query and booking."""
 
@@ -23,9 +22,6 @@ def create_calendar_tools(
         description="Get all available appointment slots for Free Demo Classes tomorrow only. Returns the complete list of tomorrow's available times. The return is formatted for speech: times are separated by commas. CRITICAL: Always call this first and present the ENTIRE list to the user (day, date, time only, no IDs) whenever they want to book a Free Demo Class, reading it exactly as returned with commas between times (never use bullets, dashes, or markdown). After showing the list, ask the user which slot they prefer and WAIT for their explicit choice. Do NOT collect name, phone number, or book anything until the user has selected a specific slot."
     )
     async def list_available_slots():
-        if agent_state and hasattr(agent_state, "update_booking_stage"):
-            agent_state.update_booking_stage("SLOT_SELECTION")
-
         now = datetime.datetime.now(tz_info)
         tomorrow = now + datetime.timedelta(days=1)
         start_time = tomorrow.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -125,15 +121,6 @@ def create_calendar_tools(
         booking_info["phone"] = phone_number
         booking_info["date"] = _format_date_human(local, now)
         booking_info["time"] = local.strftime("%I:%M %p")
-
-        if agent_state:
-            agent_state.caller_name = name
-            agent_state.name_confirmed = True
-            agent_state.phone_number = phone_number
-            agent_state.phone_confirmed = True
-            agent_state.selected_slot = selected_slot
-            if hasattr(agent_state, "update_booking_stage"):
-                agent_state.update_booking_stage("COMPLETED")
 
         return f"Success: The appointment was scheduled for {_format_date_human(local, now)}."
 
