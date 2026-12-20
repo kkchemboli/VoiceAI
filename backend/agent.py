@@ -46,7 +46,6 @@ from core.observability import (
 from core.patches import apply_audio_patches
 from core.agent import InstituteVoiceAgent
 from core.autocut import hang_up_call, autocut_monitor
-from core.livekit_rooms import delete_room
 from prompts import DEFAULT_GREETING, DEFAULT_OUTBOUND_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
 from services import (
     fetch_agent_config_from_supabase,
@@ -103,6 +102,11 @@ async def entrypoint(ctx: JobContext):
         call_id=str(job_meta.get("callId") or "-"),
         room_id=ctx.room.name,
     )
+    # Fail before joining the room: a missing calendar key must not let the
+    # worker accept a job, join, and then die leaving the callee in silence.
+    # The __main__ startup check normally catches this before any job lands.
+    if not settings.cal_api_key:
+        raise RuntimeError("CAL_API_KEY is not configured. Set it in the deployment environment.")
     otel_token = attach_otel_context(
         extract_otel_context(
             {
@@ -195,6 +199,8 @@ async def entrypoint(ctx: JobContext):
     agent_config = await fetch_agent_config_from_supabase()
 
     recipient_name = str(job_meta.get("recipientName") or "").strip()
+    if recipient_name.lower() in {"student", "unknown", "none", "prospect"}:
+        recipient_name = ""
     target_course = str(job_meta.get("targetCourse") or "").strip() or "our technical programs"
     if "course" not in target_course.lower() and "program" not in target_course.lower():
         target_course = f"our {target_course} course"
@@ -202,6 +208,11 @@ async def entrypoint(ctx: JobContext):
     # Direction comes from dispatch metadata (set by the outbound dialer), not
     # from parsing the room name. Inbound jobs carry no direction.
     is_outbound = job_meta.get("direction") == "outbound"
+    if not is_outbound and job_meta.get("callId"):
+        logger.warning(
+            "Job has a callId but no direction=outbound metadata; treating as inbound "
+            "(manual dispatch without dialer metadata?)"
+        )
 
     if is_outbound:
         logger.info("OUTBOUND call detected. Using refined outbound persona.")
@@ -241,9 +252,6 @@ async def entrypoint(ctx: JobContext):
             f"{rag_engine.chunk_count} chunks, fp={rag_engine.kb_hash}"
         )
 
-    initial_ctx = llm.ChatContext()
-    initial_ctx.add_message(role="system", content=system_prompt)
-
     timezone = settings.timezone
     try:
         from zoneinfo import ZoneInfo
@@ -251,8 +259,19 @@ async def entrypoint(ctx: JobContext):
     except Exception as e:
         tz_info = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-    if not settings.cal_api_key:
-        raise RuntimeError("CAL_API_KEY is not configured. Set it in the deployment environment.")
+    initial_ctx = llm.ChatContext()
+    initial_ctx.add_message(role="system", content=system_prompt)
+    # Anchor weekday/date references ("next Monday", "tomorrow") the caller
+    # makes while booking; the model otherwise has no clock in context.
+    _today = datetime.datetime.now(tz_info)
+    initial_ctx.add_message(
+        role="system",
+        content=(
+            f"[CURRENT DATE: {_today.strftime('%A, %d %B %Y')} ({timezone}) "
+            "Use this to resolve weekday and date references like 'tomorrow' or 'next Monday'.]"
+        ),
+    )
+
     cal = CalComCalendar(api_key=settings.cal_api_key, timezone=timezone, event_id=settings.cal_event_id)
     await cal.initialize()
 
@@ -464,6 +483,7 @@ if __name__ == "__main__":
             "LIVEKIT_API_KEY": settings.livekit_api_key,
             "LIVEKIT_API_SECRET": settings.livekit_api_secret,
             "OPENAI_API_KEY": settings.openai_api_key,
+            "CAL_API_KEY": settings.cal_api_key,
         }.items()
         if not value
     ]

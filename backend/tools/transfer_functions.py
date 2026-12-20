@@ -1,9 +1,11 @@
-import os
+import asyncio
 import logging
 from typing import Annotated, Optional
 
 from livekit import agents, api
 from livekit.agents import llm
+from livekit.agents.llm import StopResponse
+from livekit.agents.voice import RunContext
 from core.config import settings
 from core.observability import mark_current_span_error
 from utils.normalizers import _normalize_phone_e164
@@ -19,11 +21,18 @@ class TransferFunctions(llm.ToolContext):
         self._on_end_call = on_end_call
 
     @llm.function_tool(description="End the call. Call this ONLY after you have said your short goodbye and the conversation is naturally complete, or when the user has said goodbye / indicated they are done. Never call it mid-booking or while a question is unanswered.")
-    async def end_call(self):
+    async def end_call(self, ctx: RunContext):
+        # Wait for the goodbye already generated this turn to finish playing
+        # before hanging up, or TTS is cut off mid-sentence. Run the hangup
+        # as a background task: closing the session from inside the tool
+        # deadlocks against the pipeline awaiting this very tool. Raising
+        # StopResponse suppresses the follow-up reply a string return would
+        # otherwise trigger against the closing session.
+        await ctx.wait_for_playout()
         logger.info("AI requested end_call after goodbye")
         if self._on_end_call is not None:
-            await self._on_end_call()
-        return "Call ending."
+            asyncio.create_task(self._on_end_call())
+        raise StopResponse()
 
     @llm.function_tool(description="Transfer the call to a human manager or support agent. Call this when the user requests a 'manager', 'senior', 'higher-up', or shows frustration that you cannot resolve. DO NOT call this for language choices.")
     async def transfer_call(self, destination: Annotated[Optional[str], "The phone number or SIP URI to transfer to."] = None):
@@ -45,13 +54,16 @@ class TransferFunctions(llm.ToolContext):
             destination = str(destination).strip()
             if destination.startswith("sip:") or destination.startswith("sips:") or destination.startswith("tel:"):
                 pass
-            elif destination.startswith("+"):
+            elif destination.startswith("+") and destination[1:].isdigit():
                 destination = f"tel:{destination}"
             elif destination.isdigit():
                 destination = f"tel:+{destination}"
             else:
+                # Word destinations ("support", "manager") normalize to
+                # themselves and are not digits; they must fall through to
+                # the configured default below, never become tel:+support.
                 cleaned = _normalize_phone_e164(destination)
-                if cleaned:
+                if cleaned and cleaned.isdigit():
                     destination = f"tel:+{cleaned.lstrip('+')}"
                 else:
                     destination = settings.default_transfer_number

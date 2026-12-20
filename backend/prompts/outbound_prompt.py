@@ -35,8 +35,13 @@ def format_outbound_prompt(
     """Format and inject recipient metadata into the outbound system prompt."""
     prompt = base_prompt.replace("[Name]", recipient_name).replace("[Course]", target_course)
 
-    prompt += (
-        f"\n\nCURRENT CONTEXT:\nYou are calling {recipient_name} specifically about the {target_course} course."
-    )
+    if recipient_name:
+        prompt += (
+            f"\n\nCURRENT CONTEXT:\nYou are calling {recipient_name} specifically about the {target_course} course."
+        )
+    else:
+        prompt += (
+            f"\n\nCURRENT CONTEXT:\nYou are calling about the {target_course} course."
+        )
 
     return prompt
