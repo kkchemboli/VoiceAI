@@ -3,7 +3,6 @@ import logging
 import time
 
 from core.livekit_rooms import delete_room
-from core.outbound_lifecycle import FailureCode
 
 logger = logging.getLogger("voice-agent")
 
@@ -98,7 +97,7 @@ async def autocut_monitor(
                     session,
                     autocut_triggered,
                     f"max call duration ({max_call_seconds}s) reached",
-                    failure_code=FailureCode.MAX_DURATION,
+                    failure_code="max_duration",
                     on_hangup=on_hangup,
                 )
                 continue
@@ -116,6 +115,6 @@ async def autocut_monitor(
                 session,
                 autocut_triggered,
                 "inactivity timeout",
-                failure_code=FailureCode.INACTIVITY,
+                failure_code="inactivity",
                 on_hangup=on_hangup,
             )
