@@ -14,6 +14,7 @@ export const useOutbound = () => {
   // Queue State
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [isLoadingQueue, setIsLoadingQueue] = useState(false);
+  const [queueError, setQueueError] = useState(false);
 
   // Initialize
   useEffect(() => {
@@ -30,8 +31,12 @@ export const useOutbound = () => {
     try {
       const data = await outboundService.getQueueStatus();
       setQueue(data);
+      setQueueError(false);
     } catch (error) {
+      // Keep the last-known queue on screen and flag the failure instead of
+      // wiping real rows to the empty state.
       console.error('Failed to fetch queue:', error);
+      setQueueError(true);
     } finally {
       setIsLoadingQueue(false);
     }
@@ -58,6 +63,17 @@ export const useOutbound = () => {
       alert(`Error: ${error.message}`);
     } finally {
       setIsSavingUrl(false);
+    }
+  };
+
+  // Clear the runtime-saved sheet URL (deployment env value, if any, applies again)
+  const handleClearSheetUrl = async () => {
+    const success = await outboundService.clearSheetUrl();
+    if (success) {
+      setSheetUrl('');
+      alert('Saved Google Sheet URL cleared. The deployment environment value (if any) now applies.');
+    } else {
+      alert('Failed to clear saved URL.');
     }
   };
 
@@ -92,6 +108,8 @@ export const useOutbound = () => {
     handleStartBulkCampaign,
     queue,
     isLoadingQueue,
-    refreshQueue
+    queueError,
+    refreshQueue,
+    handleClearSheetUrl
   };
 };

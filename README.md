@@ -121,7 +121,8 @@ Copy `backend/.env.example` to `backend/.env` and fill in the values:
 | `LOGIN_MAX_FAILURES` / `LOGIN_FAILURE_WINDOW_SECONDS` | Failed-login rate limit (defaults: 5 failures per 900 seconds per client IP) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Call summary reports |
 | `REDIS_URL` | Celery broker, RAG index cache and build lock, runtime config store (default `redis://localhost:6379/0`) |
-| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API. Default is the localhost allowlist (`http://localhost:8080`); for a Quick Tunnel set the exact `https://<...>` origin instead of `*`. The deployed SPA is same-origin through nginx, so CORS is not needed in production. |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated browser origins allowed to call the API. Default is the localhost allowlist (`http://localhost:5173,http://localhost:3000`); for a Quick Tunnel set the exact `https://<...>` origin instead of `*`. The deployed SPA is same-origin through nginx, so CORS is not needed in production. |
+| `TZ` | IANA timezone for the calling window and slot times (default `Asia/Kolkata`) |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` | Langfuse project credentials and region/self-hosted URL for voice-agent traces |
 
 Secrets are injected at runtime only; they are never baked into images or committed.

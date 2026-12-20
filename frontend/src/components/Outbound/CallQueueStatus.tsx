@@ -6,12 +6,14 @@ interface CallQueueStatusProps {
   queue: QueueItem[];
   isLoading: boolean;
   onRefresh: () => void;
+  queueError?: boolean;
 }
 
 export const CallQueueStatus: React.FC<CallQueueStatusProps> = ({
   queue,
   isLoading,
-  onRefresh
+  onRefresh,
+  queueError
 }) => {
   const getStatusIcon = (status: string) => {
     switch (status) {
@@ -40,6 +42,11 @@ export const CallQueueStatus: React.FC<CallQueueStatusProps> = ({
           <RefreshCw size={16} />
         </button>
       </div>
+      {queueError && (
+        <p className="card-description" style={{ color: '#f87171', margin: '0.5rem 1rem' }}>
+          Couldn't refresh the queue — showing last known values.
+        </p>
+      )}
 
       <div className="status-table-wrapper">
         <table className="status-table">
