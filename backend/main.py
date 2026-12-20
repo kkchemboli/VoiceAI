@@ -49,10 +49,12 @@ async def lifespan(app: FastAPI):
     app.state.startup_complete = False
     logger.info("Initializing backend services...")
     try:
-        if hasattr(calendar_service, 'initialize'):
+        if calendar_service is None:
+            logger.error("CAL_API_KEY not configured; calendar service unavailable (readiness will report not_ready).")
+        elif hasattr(calendar_service, 'initialize'):
             await calendar_service.initialize()
-        app.state.startup_complete = True
-        logger.info("Services initialized successfully.")
+            app.state.startup_complete = True
+            logger.info("Services initialized successfully.")
     except Exception as e:
         logger.error(f"Failed to initialize services: {e}")
         
@@ -182,9 +184,10 @@ elif settings.allow_fake_calendar:
     logger.warning("CAL_API_KEY not configured; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
     calendar_service = FakeCalendar(timezone=timezone)
 else:
-    raise RuntimeError(
-        "CAL_API_KEY is not configured. Set it, or set ALLOW_FAKE_CALENDAR=true for local development."
-    )
+    # Deferred failure: the API still boots (health/readiness report the
+    # problem) instead of dying at import for every endpoint.
+    logger.error("CAL_API_KEY is not configured; calendar endpoints will be unavailable and readiness will report not_ready.")
+    calendar_service = None
 
 
 # Models and Schemas
@@ -518,8 +521,7 @@ async def get_appointments(year: int = None, month: int = None):
     start_time = target_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     end_time = (start_time + datetime.timedelta(days=32)).replace(day=1)
 
-    if not cal_api_key:
-        # FakeCalendar holds no bookings worth listing; never fabricate any.
+    if calendar_service is None:
         return []
 
     try:

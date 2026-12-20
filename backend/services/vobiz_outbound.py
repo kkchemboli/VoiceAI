@@ -97,7 +97,10 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
             "LIVEKIT_API_SECRET, and LIVEKIT_SIP_OUTBOUND_TRUNK_ID."
         )
 
-    destination_number = "+" + _normalize_phone_e164(destination_number)
+    _clean_destination = _normalize_phone_e164(destination_number)
+    if not _clean_destination:
+        raise NotDialedError("empty destination number")
+    destination_number = "+" + _clean_destination
 
     base_room = settings.livekit_sip_room
     room_name = f"{base_room}-{uuid.uuid4().hex[:6]}"

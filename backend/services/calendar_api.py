@@ -26,7 +26,8 @@ def _tz_or_utc(timezone: str):
         return ZoneInfo(timezone)
     except Exception:
         logger.warning("Unknown timezone %r; falling back to UTC for calendar slots.", timezone)
-        return datetime.timezone.utc
+        # ZoneInfo("UTC"), not datetime.timezone.utc: callers use .key.
+        return ZoneInfo("UTC")
 
 
 class SlotUnavailableError(Exception):

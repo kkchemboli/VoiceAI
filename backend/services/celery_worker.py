@@ -88,14 +88,18 @@ DIAL_TASK_EXPIRES_SECONDS = 120
 DISPATCH_LOCK = "dispatch:lock"
 DISPATCH_LOCK_TTL_SECONDS = 60  # far longer than a run; frees the lock if a worker dies holding it
 WINDOW_OPEN_KEY = "dispatch:window-open-scheduled"
-IST = pytz.timezone(settings.timezone)
+try:
+    IST = pytz.timezone(settings.timezone)
+except Exception:
+    logger.warning("Unknown timezone %r; falling back to UTC for calling window.", settings.timezone)
+    IST = pytz.timezone("UTC")
 
 supabase = get_supabase_client()
 
 
 def in_calling_window() -> bool:
     """True while within the configured calling window (settings.timezone)."""
-    now_local = datetime.datetime.now(pytz.timezone(settings.timezone))
+    now_local = datetime.datetime.now(IST)
     return settings.calling_window_start_hour <= now_local.hour < settings.calling_window_end_hour
 
 
