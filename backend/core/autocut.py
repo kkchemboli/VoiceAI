@@ -13,11 +13,11 @@ def is_closing_assistant_message(text: str) -> bool:
     return any(
         closing_line in normalized
         for closing_line in (
-            "thank you for contacting expert institute. have a wonderful day",
-            "expert institute से contact करने के लिए thank you",
+            "thank you for contacting the institute. have a wonderful day",
+            "the institute से contact करने के लिए thank you",
             "we look forward to meeting you in the free demo class",
-            "thank you for calling expert institute. goodbye",
-            "expert institute call करने के लिए धन्यवाद. goodbye",
+            "thank you for calling the institute. goodbye",
+            "the institute call करने के लिए धन्यवाद. goodbye",
         )
     )
 

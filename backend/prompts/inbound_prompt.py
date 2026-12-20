@@ -3,7 +3,7 @@ from .course_prompt import COURSE_PROMPT
 from .booking_prompt import BOOKING_PROMPT
 
 DEFAULT_GREETING = (
-    "Hi, thanks for calling Expert Institute! How can I help you today?"
+    "Hi, thanks for calling! How can I help you today?"
 )
 
 DEFAULT_SYSTEM_PROMPT = f"""{CORE_PROMPT}

@@ -71,7 +71,7 @@ export const useOutbound = () => {
     setIsDialing(true);
     try {
       await outboundService.triggerBulkCampaign();
-      alert('Outbound campaign started! Neha will now call everyone row-by-row.');
+      alert('Outbound campaign started! The agent will now call everyone row-by-row.');
       setActiveTab('queue');
       refreshQueue();
     } catch (error: any) {

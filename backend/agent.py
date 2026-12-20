@@ -44,7 +44,7 @@ from core.observability import (
 
 # Core, Prompts, Services, Tools, Utils Imports
 from core.patches import apply_audio_patches
-from core.agent import ExpertInstituteAgent
+from core.agent import InstituteVoiceAgent
 from core.autocut import is_closing_assistant_message, hang_up_call, autocut_monitor
 from prompts import DEFAULT_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
 from services import (
@@ -249,7 +249,7 @@ async def entrypoint(ctx: JobContext):
             greeting_text = db_outbound_greeting.replace("[Name]", recipient_name).replace("[Course]", target_course)
         else:
             if is_generic_name:
-                greeting_text = f"Hello! I'm Neha calling from Expert Institute, New Delhi. I'm calling because we received an inquiry regarding {target_course}. Is this a good time to speak?"
+                greeting_text = f"Hello! I'm calling because we received an inquiry regarding {target_course}. Is this a good time to speak?"
             else:
                 greeting_text = f"Hi, am I speaking with {recipient_name}?"
     else:
@@ -346,7 +346,7 @@ async def entrypoint(ctx: JobContext):
         if ctx.room.isconnected():
             await hang_up_call(ctx, session, autocut_triggered, "assistant closing detected")
 
-    agent = ExpertInstituteAgent(
+    agent = InstituteVoiceAgent(
         instructions=initial_ctx.messages()[0].text_content,
         llm=llm_node,
         stt=stt_node,

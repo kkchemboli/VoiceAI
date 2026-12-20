@@ -230,7 +230,7 @@ class CalComCalendar(Calendar):
             "eventTypeId": self._lk_event_id,
             "attendee": {
                 "name": attendee_name,
-                "email": f"{normalized_phone.replace('+', '')}@expertinstitute.in",
+                "email": f"{normalized_phone.replace('+', '')}@example.com",
                 "phoneNumber": normalized_phone,
                 "timeZone": str(self.tz),
                 "language": "en",

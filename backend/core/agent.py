@@ -10,7 +10,7 @@ from core.router import handle_user_turn_completed
 logger = logging.getLogger("voice-agent")
 
 
-class ExpertInstituteAgent(Agent):
+class InstituteVoiceAgent(Agent):
     def __init__(
         self,
         fnc_ctx=None,

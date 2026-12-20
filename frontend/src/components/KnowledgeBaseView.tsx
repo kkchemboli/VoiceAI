@@ -84,7 +84,7 @@ export const KnowledgeBaseView: React.FC = () => {
     <div className="main-container">
       <header className="view-header">
         <h1 className="title">Knowledge Base</h1>
-        <p className="subtitle">Configure training data and manage transcripts for Neha's intelligence</p>
+        <p className="subtitle">Configure training data and manage transcripts for the agent's knowledge</p>
       </header>
 
       <div className="tab-navigation">

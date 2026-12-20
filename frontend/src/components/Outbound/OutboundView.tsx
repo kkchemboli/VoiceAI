@@ -68,7 +68,7 @@ export const OutboundView: React.FC = () => {
 
             <section className="action-card-glow text-center">
               <h3 className="glow-title">Start Your Campaign</h3>
-              <p className="glow-description">Neha will call every student in your sheet one-by-one, waiting for each to finish before starting the next.</p>
+              <p className="glow-description">The agent will call every student in your sheet one-by-one, waiting for each to finish before starting the next.</p>
               
               <button 
                 className="btn-massive-outbound"
