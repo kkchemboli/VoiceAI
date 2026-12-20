@@ -88,6 +88,13 @@ class Settings:
             "CORS_ALLOWED_ORIGINS",
             "http://localhost:5173,http://localhost:3000",
         )
+        window_start = _int_or(os.getenv("CALLING_WINDOW_START_HOUR"), 8)
+        window_end = _int_or(os.getenv("CALLING_WINDOW_END_HOUR"), 20)
+        if not (0 <= window_start < window_end <= 24):
+            raise ValueError(
+                f"Invalid calling window {window_start}-{window_end}: "
+                "need CALLING_WINDOW_START_HOUR < CALLING_WINDOW_END_HOUR within 0..24"
+            )
         return cls(
             timezone=os.getenv("TZ", "Asia/Kolkata"),
             cors_allowed_origins=tuple(origin.strip() for origin in origins.split(",") if origin.strip()),
@@ -114,8 +121,8 @@ class Settings:
             tts_temperature=_float_or(os.getenv("TTS_TEMPERATURE"), 0.6),
             groq_api_key=os.getenv("GROQ_API_KEY"),
             groq_llm_model=os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b"),
-            calling_window_start_hour=_int_or(os.getenv("CALLING_WINDOW_START_HOUR"), 8),
-            calling_window_end_hour=_int_or(os.getenv("CALLING_WINDOW_END_HOUR"), 20),
+            calling_window_start_hour=window_start,
+            calling_window_end_hour=window_end,
             cal_attendee_email_domain=os.getenv("CAL_ATTENDEE_EMAIL_DOMAIN", "example.com"),
             zipper_access_token=os.getenv("ZIPER_ACCESS_TOKEN") or os.getenv("ZIPER_API_TOKEN"),
             zipper_instance_id=os.getenv("ZIPER_INSTANCE_ID"),

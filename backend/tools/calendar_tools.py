@@ -23,7 +23,11 @@ def create_calendar_tools(
     )
     async def list_available_slots(days_ahead: int = 1):
         now = datetime.datetime.now(tz_info)
-        target_day = now + datetime.timedelta(days=max(0, min(int(days_ahead), 7)))
+        try:
+            offset = int(days_ahead)
+        except (TypeError, ValueError):
+            offset = 1
+        target_day = now + datetime.timedelta(days=max(0, min(offset, 7)))
         start_time = target_day.replace(hour=0, minute=0, second=0, microsecond=0)
         slots = await cal.list_available_slots(
             start_time=start_time,
