@@ -1,17 +1,11 @@
 import json
 import logging
-import os
 import aiohttp
+
+from core.config import settings
 from utils.normalizers import _normalize_phone_e164
 
 logger = logging.getLogger("voice-agent")
-
-# WABridge Credentials
-WABRIDGE_AUTH_KEY = os.getenv("WABRIDGE_AUTH_KEY")
-WABRIDGE_APP_KEY = os.getenv("WABRIDGE_APP_KEY")
-WABRIDGE_DEVICE_ID = os.getenv("WABRIDGE_DEVICE_ID")
-WABRIDGE_TEMPLATE_ID = os.getenv("WABRIDGE_TEMPLATE_ID")
-WABRIDGE_MEDIA_TYPE = os.getenv("WABRIDGE_MEDIA_TYPE", "text")
 
 
 async def send_ziper_whatsapp(phone_number, message_text):
@@ -23,8 +17,8 @@ async def send_ziper_whatsapp(phone_number, message_text):
 
     logger.info(f"Preparing to send Ziper.io WhatsApp message to {clean_phone}...")
 
-    access_token = os.getenv("ZIPER_ACCESS_TOKEN") or os.getenv("ZIPER_API_TOKEN")
-    instance_id = os.getenv("ZIPER_INSTANCE_ID")
+    access_token = settings.zipper_access_token
+    instance_id = settings.zipper_instance_id
 
     if not access_token or not instance_id:
         logger.error(
@@ -65,26 +59,26 @@ async def send_wabridge_whatsapp(phone_number, template_id=None):
         return
 
     clean_phone = _normalize_phone_e164(phone_number)
-    actual_template = template_id or WABRIDGE_TEMPLATE_ID
+    actual_template = template_id or settings.wabridge_template_id
 
     logger.info(
-        f"Sending WABridge template to {clean_phone} | template={actual_template} | media_type={WABRIDGE_MEDIA_TYPE}"
+        f"Sending WABridge template to {clean_phone} | template={actual_template} | media_type={settings.wabridge_media_type}"
     )
 
-    if not all([WABRIDGE_AUTH_KEY, WABRIDGE_APP_KEY, WABRIDGE_DEVICE_ID, WABRIDGE_TEMPLATE_ID]):
+    if not all([settings.wabridge_auth_key, settings.wabridge_app_key, settings.wabridge_device_id, settings.wabridge_template_id]):
         logger.error("WABridge credentials or Template ID missing! Please check your .env file.")
         return
 
     try:
         url = "https://web.wabridge.com/api/createmessage"
         params = {
-            "auth-key": WABRIDGE_AUTH_KEY,
-            "app-key": WABRIDGE_APP_KEY,
-            "device_id": WABRIDGE_DEVICE_ID,
+            "auth-key": settings.wabridge_auth_key,
+            "app-key": settings.wabridge_app_key,
+            "device_id": settings.wabridge_device_id,
             "destination_number": clean_phone,
             "template_id": actual_template,
             "variables": "[]",
-            "media_type": WABRIDGE_MEDIA_TYPE,
+            "media_type": settings.wabridge_media_type,
         }
 
         async with aiohttp.ClientSession() as session:

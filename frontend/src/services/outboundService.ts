@@ -1,4 +1,4 @@
-const API_BASE = import.meta.env.VITE_API_URL || '';
+export const API_BASE = import.meta.env.VITE_API_URL || '';
 
 export interface QueueItem {
   id: string;
@@ -109,28 +109,22 @@ export const outboundService = {
    * Fetches the current call queue status.
    */
   async getQueueStatus(): Promise<QueueItem[]> {
-    try {
-      const response = await fetch(`${API_BASE}/api/outbound/queue`);
-      if (!response.ok) {
-        // Fallback for development if endpoint doesn't exist yet
-        return this.getMockQueue();
-      }
-      return await response.json();
-    } catch (error) {
-      console.warn('Queue API error, using mock data:', error);
-      return this.getMockQueue();
+    // Throws on failure so callers can keep last-known data and surface an
+    // error; returning [] here made an API outage look like an empty queue.
+    const response = await fetch(`${API_BASE}/api/outbound/queue`);
+    if (!response.ok) {
+      throw new Error(`Queue API returned ${response.status}`);
     }
+    return await response.json();
   },
 
-  /**
-   * Mock data for development and demonstration.
-   */
-  getMockQueue(): QueueItem[] {
-    return [
-      { id: '1', phone: '+919988776655', status: 'success', timestamp: new Date(Date.now() - 3600000).toISOString() },
-      { id: '2', phone: '+917766554433', status: 'failed', timestamp: new Date(Date.now() - 1800000).toISOString(), error: 'No Answer' },
-      { id: '3', phone: '+918877665544', status: 'calling', timestamp: new Date(Date.now() - 60000).toISOString() },
-      { id: '4', phone: '+916655443322', status: 'pending', timestamp: new Date().toISOString() },
-    ];
+  async clearSheetUrl(): Promise<boolean> {
+    try {
+      const response = await fetch(`${API_BASE}/api/config/sheet-url`, { method: 'DELETE' });
+      return response.ok;
+    } catch (error) {
+      console.error('Error clearing sheet URL:', error);
+      return false;
+    }
   }
 };

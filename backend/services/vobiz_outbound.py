@@ -10,6 +10,8 @@ from google.protobuf.duration_pb2 import Duration
 from livekit import api
 
 from core.config import settings
+from core.outbound_lifecycle import CallStatus
+from utils.normalizers import _normalize_phone_e164
 
 from core.observability import current_traceparent, set_correlation
 
@@ -20,10 +22,10 @@ load_dotenv()
 
 # SIP final response code -> outbound_calls.status. Anything unlisted is "failed".
 SIP_STATUS_MAP = {
-    "486": "busy", "600": "busy",
-    "408": "no_answer", "480": "no_answer", "487": "no_answer",
-    "603": "declined",
-    "404": "invalid_number", "484": "invalid_number", "604": "invalid_number",
+    "486": CallStatus.BUSY, "600": CallStatus.BUSY,
+    "408": CallStatus.NO_ANSWER, "480": CallStatus.NO_ANSWER, "487": CallStatus.NO_ANSWER,
+    "603": CallStatus.DECLINED,
+    "404": CallStatus.INVALID_NUMBER, "484": CallStatus.INVALID_NUMBER, "604": CallStatus.INVALID_NUMBER,
 }
 
 
@@ -75,7 +77,7 @@ def dial_failure(error: Exception) -> DialFailedError:
     sip_status = None
     if isinstance(error, api.TwirpError):
         sip_status = error.metadata.get("sip_status_code")
-    return DialFailedError(SIP_STATUS_MAP.get(sip_status or "", "failed"), sip_status, str(error))
+    return DialFailedError(SIP_STATUS_MAP.get(sip_status or "", CallStatus.FAILED), sip_status, str(error))
 
 
 async def make_outbound_call(destination_number, recipient_name="Student", target_course="our technical programs", call_id=None):
@@ -85,10 +87,10 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     Raises NotDialedError when nothing was sent to the carrier, DialFailedError when
     the call was dialled but not answered. The agent records how the call ends.
     """
-    url = os.getenv("LIVEKIT_URL")
-    api_key = os.getenv("LIVEKIT_API_KEY")
-    api_secret = os.getenv("LIVEKIT_API_SECRET")
-    trunk_id = os.getenv("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
+    url = settings.livekit_url
+    api_key = settings.livekit_api_key
+    api_secret = settings.livekit_api_secret
+    trunk_id = settings.livekit_sip_outbound_trunk_id
 
     if not all([url, api_key, api_secret, trunk_id]):
         raise RuntimeError(
@@ -96,15 +98,12 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
             "LIVEKIT_API_SECRET, and LIVEKIT_SIP_OUTBOUND_TRUNK_ID."
         )
 
-    destination_number = destination_number.strip().replace(" ", "").replace("-", "")
-    
-    if len(destination_number) == 10 and destination_number.isdigit():
-        logger.info("Smart formatting applied for 10-digit destination")
-        destination_number = '+91' + destination_number
-    elif not destination_number.startswith('+'):
-        destination_number = '+' + destination_number
+    _clean_destination = _normalize_phone_e164(destination_number)
+    if not _clean_destination:
+        raise NotDialedError("empty destination number")
+    destination_number = "+" + _clean_destination
 
-    base_room = os.getenv("LIVEKIT_SIP_ROOM", "outbound-call")
+    base_room = settings.livekit_sip_room
     room_name = f"{base_room}-{uuid.uuid4().hex[:6]}"
 
     lkapi = api.LiveKitAPI(url, api_key, api_secret)
@@ -118,6 +117,8 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     metadata_obj: dict = {
         "recipientName": recipient_name,
         "targetCourse": target_course,
+        "direction": "outbound",
+        "phoneNumber": destination_number,
     }
     if call_id:
         metadata_obj["callId"] = str(call_id)

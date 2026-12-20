@@ -250,7 +250,10 @@ The campaign Sheet URL is deliberately **not** environment-only. `GOOGLE_SHEET_U
 seeds the initial value, but operators change it at runtime through
 `POST /api/config/sheet-url`, which writes `config:google_sheet_url` in Redis so
 the change reaches every replica without a restart. If both are set, the
-environment variable wins, which is the intended way to pin a value.
+runtime-saved Redis value wins (so admin saves are never silently ineffective
+on other processes); `DELETE /api/config/sheet-url` clears it and falls back
+to the environment value. Note the consequence: fixing a wrong URL purely via
+deployment env has no effect while a saved value exists — clear it first.
 
 Secrets are injected at runtime and are not committed. They are also kept out of
 image layers: [`.dockerignore`](../.dockerignore) excludes `.env` files and

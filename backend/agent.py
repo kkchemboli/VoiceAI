@@ -11,7 +11,7 @@ import time
 from typing import Optional
 
 from rag import RAGEngine, KnowledgeDoc
-from services.calendar_api import CalComCalendar, FakeCalendar
+from services.calendar_api import CalComCalendar
 from tools.transfer_functions import TransferFunctions
 
 from livekit.agents import AutoSubscribe, JobContext, JobProcess, WorkerOptions, cli, llm
@@ -45,12 +45,13 @@ from core.observability import (
 # Core, Prompts, Services, Tools, Utils Imports
 from core.patches import apply_audio_patches
 from core.agent import InstituteVoiceAgent
-from core.autocut import is_closing_assistant_message, hang_up_call, autocut_monitor
-from prompts import DEFAULT_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
+from core.autocut import hang_up_call, autocut_monitor
+from prompts import DEFAULT_GREETING, DEFAULT_OUTBOUND_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
 from services import (
     fetch_agent_config_from_supabase,
     save_call_log_to_supabase,
     record_outbound_call_result,
+    record_outbound_call_failure,
     send_ziper_whatsapp,
     send_wabridge_whatsapp,
     generate_call_summary,
@@ -74,22 +75,6 @@ if otel_tracer_provider is not None:
 init_sentry("voice-agent")
 
 OPENAI_LLM_MODEL = settings.openai_llm_model
-
-
-def is_legacy_prompt(prompt_text: Optional[str]) -> bool:
-    """Detect if a prompt string is a stale dump of the old ~900-line legacy system prompt."""
-    if not prompt_text or not prompt_text.strip():
-        return False
-    lower = prompt_text.lower()
-    legacy_signatures = [
-        "updated 2026",
-        "step 1 – overview",
-        "step 2 – outcome",
-        "phase 1: greeting (updated 2026)",
-        "avoid bookish hindi",
-        "प्रशिक्षण",
-    ]
-    return any(sig in lower for sig in legacy_signatures)
 
 
 def prewarm(proc: JobProcess):
@@ -118,6 +103,11 @@ async def entrypoint(ctx: JobContext):
         call_id=str(job_meta.get("callId") or "-"),
         room_id=ctx.room.name,
     )
+    # Fail before joining the room: a missing calendar key must not let the
+    # worker accept a job, join, and then die leaving the callee in silence.
+    # The __main__ startup check normally catches this before any job lands.
+    if not settings.cal_api_key:
+        raise RuntimeError("CAL_API_KEY is not configured. Set it in the deployment environment.")
     otel_token = attach_otel_context(
         extract_otel_context(
             {
@@ -209,57 +199,39 @@ async def entrypoint(ctx: JobContext):
 
     agent_config = await fetch_agent_config_from_supabase()
 
-    recipient_name = "Student"
-    target_course = "our technical programs"
+    recipient_name = str(job_meta.get("recipientName") or "").strip()
+    if recipient_name.lower() in {"student", "unknown", "none", "prospect"}:
+        recipient_name = ""
+    target_course = str(job_meta.get("targetCourse") or "").strip() or "our technical programs"
+    if "course" not in target_course.lower() and "program" not in target_course.lower():
+        target_course = f"our {target_course} course"
 
-    if job_meta:
-        try:
-            recipient_name = job_meta.get("recipientName", recipient_name)
-            target_course = job_meta.get("targetCourse", target_course)
-
-            generic_vals = ["our technical programs", "our training programs", "technical programs", "training programs", "none", "unknown"]
-            if not target_course or target_course.lower().strip() in generic_vals:
-                target_course = "our mobile repairing course"
-            else:
-                if "course" not in target_course.lower() and "program" not in target_course.lower():
-                    target_course = f"our {target_course} course"
-                else:
-                    target_course = f"our {target_course}"
-
-            logger.info(f"Metadata detected: Calling {recipient_name} for {target_course}")
-        except Exception as e:
-            logger.warning(f"Metadata provided but failed to parse: {e}")
-
-    is_generic_name = recipient_name.lower().strip() in ["student", "unknown", "none", "prospect", ""]
-    room_name = ctx.room.name.lower()
-    is_outbound = "outbound" in room_name
+    # Direction comes from dispatch metadata (set by the outbound dialer), not
+    # from parsing the room name. Inbound jobs carry no direction.
+    is_outbound = job_meta.get("direction") == "outbound"
+    if not is_outbound and job_meta.get("callId"):
+        logger.warning(
+            "Job has a callId but no direction=outbound metadata; treating as inbound "
+            "(manual dispatch without dialer metadata?)"
+        )
 
     if is_outbound:
         logger.info("OUTBOUND call detected. Using refined outbound persona.")
         db_outbound_prompt = agent_config.get("outbound_system_prompt")
-        if is_legacy_prompt(db_outbound_prompt):
-            logger.info("Stale legacy outbound prompt detected in Supabase; using modular OUTBOUND_SYSTEM_PROMPT.")
-            base_prompt = OUTBOUND_SYSTEM_PROMPT
-        else:
-            base_prompt = db_outbound_prompt if (db_outbound_prompt and db_outbound_prompt.strip()) else OUTBOUND_SYSTEM_PROMPT
-        system_prompt = format_outbound_prompt(base_prompt, recipient_name, target_course, is_generic_name)
+        base_prompt = db_outbound_prompt if (db_outbound_prompt and db_outbound_prompt.strip()) else OUTBOUND_SYSTEM_PROMPT
+        system_prompt = format_outbound_prompt(base_prompt, recipient_name, target_course)
 
         db_outbound_greeting = agent_config.get("outbound_opening_greeting")
         if db_outbound_greeting and db_outbound_greeting.strip():
             greeting_text = db_outbound_greeting.replace("[Name]", recipient_name).replace("[Course]", target_course)
+        elif recipient_name:
+            greeting_text = DEFAULT_OUTBOUND_GREETING.replace("[Name]", recipient_name)
         else:
-            if is_generic_name:
-                greeting_text = f"Hello! I'm calling because we received an inquiry regarding {target_course}. Is this a good time to speak?"
-            else:
-                greeting_text = f"Hi, am I speaking with {recipient_name}?"
+            greeting_text = "Hello! Is this a good time to speak?"
     else:
         logger.info("INBOUND call detected. Using standard configuration.")
         db_system_prompt = agent_config.get("system_prompt")
-        if is_legacy_prompt(db_system_prompt):
-            logger.info("Stale legacy inbound prompt detected in Supabase; using modular DEFAULT_SYSTEM_PROMPT.")
-            system_prompt = DEFAULT_SYSTEM_PROMPT
-        else:
-            system_prompt = db_system_prompt if (db_system_prompt and db_system_prompt.strip()) else DEFAULT_SYSTEM_PROMPT
+        system_prompt = db_system_prompt if (db_system_prompt and db_system_prompt.strip()) else DEFAULT_SYSTEM_PROMPT
         greeting_text = agent_config.get("opening_greeting", DEFAULT_GREETING)
 
 
@@ -281,54 +253,51 @@ async def entrypoint(ctx: JobContext):
             f"{rag_engine.chunk_count} chunks, fp={rag_engine.kb_hash}"
         )
 
-    initial_ctx = llm.ChatContext()
-    initial_ctx.add_message(role="system", content=system_prompt)
-
-    timezone = "Asia/Kolkata"
+    timezone = settings.timezone
     try:
         from zoneinfo import ZoneInfo
         tz_info = ZoneInfo(timezone)
     except Exception as e:
         tz_info = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-    cal_event_id = os.getenv("CAL_EVENT_ID")
-    try:
-        cal_event_id = int(cal_event_id) if cal_event_id else None
-    except ValueError:
-        cal_event_id = None
+    initial_ctx = llm.ChatContext()
+    initial_ctx.add_message(role="system", content=system_prompt)
+    # Anchor weekday/date references ("next Monday", "tomorrow") the caller
+    # makes while booking; the model otherwise has no clock in context.
+    _today = datetime.datetime.now(tz_info)
+    initial_ctx.add_message(
+        role="system",
+        content=(
+            f"[CURRENT DATE: {_today.strftime('%A, %d %B %Y')} ({timezone}) "
+            "Use this to resolve weekday and date references like 'tomorrow' or 'next Monday'.]"
+        ),
+    )
 
-    if cal_api_key := os.getenv("CAL_API_KEY", None):
-        cal = CalComCalendar(api_key=cal_api_key, timezone=timezone, event_id=cal_event_id)
-    else:
-        cal = FakeCalendar(timezone=timezone)
+    cal = CalComCalendar(api_key=settings.cal_api_key, timezone=timezone, event_id=settings.cal_event_id)
     await cal.initialize()
 
     _slots_map = {}
     _slots_normalized = {}
     booking_info = {"booked": False, "name": "", "phone": "", "date": "", "time": ""}
 
-    llm_node = openai.LLM(model=OPENAI_LLM_MODEL, temperature=0.1)
-    stt_node = sarvam.STT(model="saaras:v3", language="unknown", mode="codemix")
+    llm_node = openai.LLM(model=OPENAI_LLM_MODEL, temperature=settings.llm_temperature)
+    stt_node = sarvam.STT(model=settings.sarvam_stt_model, language="unknown", mode="codemix")
     tts_node = sarvam.TTS(
         target_language_code="hi-IN",
-        model="bulbul:v3",
-        speaker="roopa",
-        pace=1.05,
+        model=settings.sarvam_tts_model,
+        speaker=settings.sarvam_tts_speaker,
+        pace=settings.sarvam_tts_pace,
         speech_sample_rate=22050,
-        temperature=0.6,
+        temperature=settings.tts_temperature,
         output_audio_bitrate="64k",
         min_buffer_size=150,
         max_chunk_length=150,
     )
 
-    user_phone = "Unknown"
-    room_name = ctx.room.name
-    if room_name.startswith("+"):
-        user_phone = room_name.split("_")[0].replace("+", "")
-    elif "_" in room_name:
-        user_phone = room_name.split("_")[0]
-
-    fnc_ctx = TransferFunctions(ctx, user_phone)
+    # Outbound jobs carry the dialled number in dispatch metadata; inbound
+    # jobs have no metadata phone (the SIP participant identity is used later
+    # for the summary instead).
+    user_phone = str(job_meta.get("phoneNumber") or "Unknown")
 
     AUTOCUT_TIMEOUT = 60
     last_user_speech_time = [time.monotonic()]
@@ -341,10 +310,31 @@ async def entrypoint(ctx: JobContext):
         last_user_speech_time[0] = time.monotonic()
         logger.info(f"AUTOCUT: timer reset due to {reason}.")
 
-    async def close_after_assistant_closing():
-        await asyncio.sleep(0.5)
+    async def request_end_call():
+        # Invoked by the LLM's end_call tool after its goodbye. `session` is
+        # assigned further below; the closure resolves it at call time.
         if ctx.room.isconnected():
-            await hang_up_call(ctx, session, autocut_triggered, "assistant closing detected")
+            await hang_up_call(ctx, session, autocut_triggered, "assistant ended the call")
+
+    async def on_autocut_hangup(failure_code) -> None:
+        """Record an autocut cutoff as a failed call, before session close.
+
+        hang_up_call runs this BEFORE session.aclose(), whose shutdown
+        callbacks would otherwise finalise the row as success and erase the
+        cutoff. Guarded to live statuses in the writer, so a call that
+        already ended naturally keeps its success.
+        """
+        call_id = job_meta.get("callId")
+        if not failure_code or not call_id:
+            return
+        try:
+            await record_outbound_call_failure(
+                str(call_id), str(failure_code), f"call ended by autocut: {failure_code}"
+            )
+        except Exception as e:
+            logger.error(f"Could not record autocut failure for call {call_id}: {e}")
+
+    fnc_ctx = TransferFunctions(ctx, user_phone, on_end_call=request_end_call)
 
     agent = InstituteVoiceAgent(
         instructions=initial_ctx.messages()[0].text_content,
@@ -357,7 +347,7 @@ async def entrypoint(ctx: JobContext):
     )
 
     calendar_tools = create_calendar_tools(
-        cal, tz_info, _slots_map, _slots_normalized, booking_info, agent_state=agent.state
+        cal, tz_info, _slots_map, _slots_normalized, booking_info
     )
 
     session = AgentSession(
@@ -382,10 +372,6 @@ async def entrypoint(ctx: JobContext):
             logger.info(f"Agent (LLM) says: {transcript}")
             agent_is_speaking[0] = False
             reset_autocut_timer("assistant response finished")
-
-            if is_closing_assistant_message(transcript):
-                logger.info("AUTOCUT: Exact assistant closing phrase detected.")
-                asyncio.create_task(close_after_assistant_closing())
 
     @session.on("agent_state_changed")
     def on_agent_state_changed(event: AgentStateChangedEvent):
@@ -471,7 +457,7 @@ async def entrypoint(ctx: JobContext):
             room_name=ctx.room.name,
         )
 
-        admin_phone = os.getenv("DEFAULT_TRANSFER_NUMBER")
+        admin_phone = settings.default_transfer_number
         await send_ziper_whatsapp(admin_phone, admin_summary_text)
 
         if user_phone_normalized:
@@ -499,6 +485,7 @@ async def entrypoint(ctx: JobContext):
             user_is_speaking,
             timeout_seconds=AUTOCUT_TIMEOUT,
             max_call_seconds=settings.outbound_max_call_seconds if is_outbound else None,
+            on_hangup=on_autocut_hangup,
         )
     except Exception as e:
         logger.error(f"Error in autocut monitor: {e}")
@@ -509,14 +496,17 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
-    required_env = [
-        "LIVEKIT_URL" if not settings.livekit_url else None,
-        "LIVEKIT_API_KEY" if not settings.livekit_api_key else None,
-        "LIVEKIT_API_SECRET" if not settings.livekit_api_secret else None,
-        "OPENAI_API_KEY" if not settings.openai_api_key else None,
+    missing_env = [
+        name
+        for name, value in {
+            "LIVEKIT_URL": settings.livekit_url,
+            "LIVEKIT_API_KEY": settings.livekit_api_key,
+            "LIVEKIT_API_SECRET": settings.livekit_api_secret,
+            "OPENAI_API_KEY": settings.openai_api_key,
+            "CAL_API_KEY": settings.cal_api_key,
+        }.items()
+        if not value
     ]
-    required_env = [name for name in required_env if name]
-    missing_env = [name for name in required_env if not os.getenv(name)]
     if missing_env:
         missing_text = ", ".join(missing_env)
         raise RuntimeError(

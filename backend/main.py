@@ -9,14 +9,17 @@ from pydantic import BaseModel
 from typing import List, Optional
 import datetime
 import asyncio
-from services.calendar_api import Calendar, FakeCalendar, CalComCalendar
+from services.calendar_api import Calendar, CalComCalendar
 from services.celery_worker import app as celery_app
 from services.dispatch_signal import request_dispatch
 from services.whatsapp_service import send_ziper_whatsapp
 from services.supabase_client import execute_query, get_supabase_client
-from services.runtime_config import get_sheet_url, set_sheet_url
+from services.runtime_config import clear_sheet_url, get_sheet_url, set_sheet_url
+from services.bulk_dialer import probe_sheet_url
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
+from utils.normalizers import is_valid_indian_mobile, normalize_phone_e164
 from core.config import settings
+from core.outbound_lifecycle import CallStatus
 from core.observability import (
     celery_task_headers,
     configure_logging,
@@ -48,10 +51,12 @@ async def lifespan(app: FastAPI):
     app.state.startup_complete = False
     logger.info("Initializing backend services...")
     try:
-        if hasattr(calendar_service, 'initialize'):
+        if calendar_service is None:
+            logger.error("CAL_API_KEY not configured; calendar service unavailable (readiness will report not_ready).")
+        elif hasattr(calendar_service, 'initialize'):
             await calendar_service.initialize()
-        app.state.startup_complete = True
-        logger.info("Services initialized successfully.")
+            app.state.startup_complete = True
+            logger.info("Services initialized successfully.")
     except Exception as e:
         logger.error(f"Failed to initialize services: {e}")
         
@@ -161,12 +166,12 @@ cal_api_key = settings.cal_api_key
 
 from prompts import (
     DEFAULT_GREETING,
+    DEFAULT_OUTBOUND_GREETING,
     DEFAULT_SYSTEM_PROMPT,
     OUTBOUND_SYSTEM_PROMPT,
 )
 
 DEFAULT_PROMPT = DEFAULT_SYSTEM_PROMPT
-DEFAULT_OUTBOUND_GREETING = "Hi, am I speaking with [Name]?"
 DEFAULT_OUTBOUND_PROMPT = OUTBOUND_SYSTEM_PROMPT
 
 
@@ -178,7 +183,10 @@ if cal_api_key:
         api_key=cal_api_key, timezone=timezone, event_id=cal_event_id
     )
 else:
-    calendar_service = FakeCalendar(timezone=timezone)
+    # Deferred failure: the API still boots (health/readiness report the
+    # problem) instead of dying at import for every endpoint.
+    logger.error("CAL_API_KEY is not configured; calendar endpoints will be unavailable and readiness will report not_ready.")
+    calendar_service = None
 
 
 # Models and Schemas
@@ -225,9 +233,15 @@ async def relay_alerts(payload: dict = Body(...)):
     if not lines:
         return {"sent": 0}
     message = "\n\n".join(lines)[:ALERT_MESSAGE_MAX_CHARS]
-    if not await send_ziper_whatsapp(os.getenv("DEFAULT_TRANSFER_NUMBER"), message):
+    if not await send_ziper_whatsapp(settings.default_transfer_number, message):
         raise HTTPException(status_code=502, detail="WhatsApp alert not delivered")
     return {"sent": len(lines)}
+
+
+def _validated_phone(raw: str) -> str | None:
+    """Normalize + validate a manually entered number, or None if invalid."""
+    cleaned = normalize_phone_e164(raw)
+    return cleaned if is_valid_indian_mobile(cleaned) else None
 
 
 @app.post("/api/outbound/call")
@@ -235,11 +249,14 @@ async def trigger_outbound_call(request: CallRequest):
     """Persist a single outbound call for the dispatcher to dial."""
     if not supabase:
         raise HTTPException(status_code=503, detail="Supabase is required for queued outbound calls")
+    phone_number = _validated_phone(request.phone_number)
+    if phone_number is None:
+        raise HTTPException(status_code=422, detail=f"Invalid phone number: {request.phone_number!r}. Enter a 10-digit Indian mobile number.")
     try:
         response = await execute_query(
             supabase.table("outbound_calls").insert({
-                "phone_number": request.phone_number,
-                "status": "pending",
+                "phone_number": phone_number,
+                "status": CallStatus.PENDING,
             })
         )
         call_record_id = response.data[0]["id"]
@@ -253,23 +270,47 @@ async def trigger_outbound_call(request: CallRequest):
 
 @app.post("/api/outbound/batch")
 async def trigger_batch_calls(request: BatchCallRequest):
-    """Persist multiple outbound calls for the dispatcher to dial."""
+    """Persist multiple outbound calls for the dispatcher to dial.
+
+    Every number is validated (and duplicates within the payload dropped)
+    before anything is inserted, so a bad entry rejects the whole batch
+    with a 422 instead of stranding earlier rows. If an insert still fails
+    mid-batch, already-inserted rows are dispatched before the error.
+    """
     if not supabase:
         raise HTTPException(status_code=503, detail="Supabase is required for queued outbound calls")
+    cleaned_numbers: list[str] = []
+    seen: set[str] = set()
+    invalid: list[str] = []
+    for raw in request.phone_numbers:
+        cleaned = _validated_phone(raw)
+        if cleaned is None:
+            invalid.append(str(raw))
+        elif cleaned not in seen:
+            seen.add(cleaned)
+            cleaned_numbers.append(cleaned)
+    if invalid:
+        shown = ", ".join(repr(x) for x in invalid[:5])
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid phone number(s): {shown}. Each entry must be a 10-digit Indian mobile number; nothing was queued.",
+        )
+    call_ids = []
     try:
-        call_ids = []
-        for phone in request.phone_numbers:
+        for phone_number in cleaned_numbers:
             response = await execute_query(
                 supabase.table("outbound_calls").insert({
-                    "phone_number": phone,
-                    "status": "pending",
+                    "phone_number": phone_number,
+                    "status": CallStatus.PENDING,
                 })
             )
             call_ids.append(response.data[0]["id"])
-        request_dispatch()
-        return {"success": True, "call_ids": call_ids, "count": len(call_ids)}
     except Exception as e:
+        if call_ids:
+            request_dispatch()
         raise HTTPException(status_code=500, detail=str(e))
+    request_dispatch()
+    return {"success": True, "call_ids": call_ids, "count": len(call_ids)}
 
 
 @app.get("/api/outbound/queue")
@@ -320,7 +361,12 @@ async def trigger_bulk_dialer():
 
 @app.post("/api/config/sheet-url")
 async def update_sheet_url(update: SheetUrlUpdate):
-    """Save the GOOGLE_SHEET_URL to runtime config (never mutates .env)."""
+    """Save the GOOGLE_SHEET_URL to runtime config (never mutates .env).
+
+    Validates by actually fetching the CSV export once, so a bad link or a
+    sheet that is not shared publicly fails here with a usable message
+    instead of later, inside the Celery import task.
+    """
     url = update.url.strip()
     if not url.startswith("https://docs.google.com/spreadsheets/"):
         raise HTTPException(
@@ -328,8 +374,30 @@ async def update_sheet_url(update: SheetUrlUpdate):
             detail="Only Google Sheets URLs are allowed (https://docs.google.com/spreadsheets/...).",
         )
 
-    await set_sheet_url(url)
+    ok, message = await probe_sheet_url(url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+
+    try:
+        await set_sheet_url(url)
+    except Exception as e:
+        logger.error(f"Could not persist sheet URL: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Sheet URL validated but could not be saved (runtime config store unavailable). Nothing was changed; try again once it is back.",
+        )
     return {"status": "success", "message": "Google Sheet URL updated and saved."}
+
+
+@app.delete("/api/config/sheet-url")
+async def delete_sheet_url():
+    """Clear the runtime-saved sheet URL so the deployment env value applies."""
+    try:
+        await clear_sheet_url()
+    except Exception as e:
+        logger.error(f"Could not clear sheet URL: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=503, detail="Runtime config store unavailable; sheet URL was not cleared.")
+    return {"status": "success", "message": "Saved Google Sheet URL cleared; the environment value (if any) now applies."}
 
 
 @app.get("/api/knowledge/status")
@@ -464,32 +532,7 @@ async def update_config(config: ConfigUpdate):
 async def get_logs(page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500)):
     """Fetch call logs with pagination"""
     if not supabase:
-        # RETURN MOCK DATA FOR TESTING
-        mock = [
-            {
-                "id": "mock-1",
-                "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                "time": "10:30 AM",
-                "phone": "+919876543210",
-                "customer": "Rahul Sharma",
-                "summary": "Interested in MacBook repairing course. Asked about placement support.",
-                "duration": "4m 12s",
-                "status": "completed",
-                "transcript": "User: Hi, I want to know about MacBook repairing. Agent: Sure, we offer basic to advanced chip-level training..."
-            },
-            {
-                "id": "mock-2",
-                "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                "time": "02:15 PM",
-                "phone": "+918800554433",
-                "customer": "Priya Singh",
-                "summary": "Booked a demo class for Mobile Repairing. Confirmed for tomorrow.",
-                "duration": "6m 45s",
-                "status": "completed",
-                "transcript": "User: aapke yahan mobile repairing course hai? Agent: Haan bilkul, basic to advanced training milti hai..."
-            }
-        ]
-        return {"data": mock, "total": len(mock)}
+        return {"data": [], "total": 0}
 
     try:
         start = (page - 1) * page_size
@@ -537,20 +580,8 @@ async def get_appointments(year: int = None, month: int = None):
     start_time = target_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     end_time = (start_time + datetime.timedelta(days=32)).replace(day=1)
 
-    if not cal_api_key:
-        # RETURN MOCK APPOINTMENTS IF CAL.COM IS NOT CONFIGURED
-        return [
-            {
-                "start": (datetime.datetime.now() + datetime.timedelta(days=1)).replace(hour=11, minute=0).isoformat() + "Z",
-                "attendee": {"name": "Test User 1", "phone": "+919999888877"},
-                "seats_booked": 1
-            },
-            {
-                "start": (datetime.datetime.now() + datetime.timedelta(days=2)).replace(hour=14, minute=30).isoformat() + "Z",
-                "attendee": {"name": "Test User 2", "phone": "+917766554433"},
-                "seats_booked": 1
-            }
-        ]
+    if calendar_service is None:
+        return []
 
     try:
         bookings = await calendar_service.list_bookings(

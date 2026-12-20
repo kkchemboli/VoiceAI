@@ -3,7 +3,7 @@ import logging
 from collections import defaultdict
 from livekit.agents import llm
 from utils.formatting import _format_date_human
-from utils.normalizers import _normalize_slot_key, _normalize_phone_e164
+from utils.normalizers import _normalize_slot_key, _normalize_phone_e164, is_valid_indian_mobile
 from core.observability import mark_current_span_error
 
 logger = logging.getLogger("voice-agent")
@@ -15,20 +15,20 @@ def create_calendar_tools(
     slots_map: dict,
     slots_normalized: dict,
     booking_info: dict,
-    agent_state=None,
 ):
     """Factory function creating scoped LLM function tools for calendar slot query and booking."""
 
     @llm.function_tool(
-        description="Get all available appointment slots for Free Demo Classes tomorrow only. Returns the complete list of tomorrow's available times. The return is formatted for speech: times are separated by commas. CRITICAL: Always call this first and present the ENTIRE list to the user (day, date, time only, no IDs) whenever they want to book a Free Demo Class, reading it exactly as returned with commas between times (never use bullets, dashes, or markdown). After showing the list, ask the user which slot they prefer and WAIT for their explicit choice. Do NOT collect name, phone number, or book anything until the user has selected a specific slot."
+        description="Get all available appointment slots for Free Demo Classes for one requested day. days_ahead means: 0 = today, 1 = tomorrow (default), 2 = day after tomorrow, up to 7. Set it from what the user asked for ('tomorrow' -> 1, 'day after tomorrow' -> 2, a named weekday -> its offset); default 1 when unspecified. Returns the complete list of that day's available times, formatted for speech with commas between times. CRITICAL: Always call this first and present the ENTIRE list to the user (day, date, time only, no IDs) whenever they want to book a Free Demo Class, reading it exactly as returned with commas between times (never use bullets, dashes, or markdown). After showing the list, ask the user which slot they prefer and WAIT for their explicit choice. Do NOT collect name, phone number, or book anything until the user has selected a specific slot."
     )
-    async def list_available_slots():
-        if agent_state and hasattr(agent_state, "update_booking_stage"):
-            agent_state.update_booking_stage("SLOT_SELECTION")
-
+    async def list_available_slots(days_ahead: int = 1):
         now = datetime.datetime.now(tz_info)
-        tomorrow = now + datetime.timedelta(days=1)
-        start_time = tomorrow.replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            offset = int(days_ahead)
+        except (TypeError, ValueError):
+            offset = 1
+        target_day = now + datetime.timedelta(days=max(0, min(offset, 7)))
+        start_time = target_day.replace(hour=0, minute=0, second=0, microsecond=0)
         slots = await cal.list_available_slots(
             start_time=start_time,
             end_time=start_time + datetime.timedelta(days=1),
@@ -77,13 +77,13 @@ def create_calendar_tools(
             )
 
         clean_phone = _normalize_phone_e164(phone_number)
-        if not clean_phone or len(clean_phone) < 10:
+        if not is_valid_indian_mobile(clean_phone):
             return (
                 f"Error: Phone number '{phone_number}' is invalid. Exactly 10 digits are required. "
                 "Ask the user for their complete 10-digit mobile number."
             )
 
-        formatted_phone = "+" + clean_phone if not clean_phone.startswith("+") else clean_phone
+        formatted_phone = "+" + clean_phone.lstrip("+")
 
         slot = slots_map.get(selected_slot)
         if not slot:
@@ -125,15 +125,6 @@ def create_calendar_tools(
         booking_info["phone"] = phone_number
         booking_info["date"] = _format_date_human(local, now)
         booking_info["time"] = local.strftime("%I:%M %p")
-
-        if agent_state:
-            agent_state.caller_name = name
-            agent_state.name_confirmed = True
-            agent_state.phone_number = phone_number
-            agent_state.phone_confirmed = True
-            agent_state.selected_slot = selected_slot
-            if hasattr(agent_state, "update_booking_stage"):
-                agent_state.update_booking_stage("COMPLETED")
 
         return f"Success: The appointment was scheduled for {_format_date_human(local, now)}."
 
