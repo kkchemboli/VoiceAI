@@ -75,7 +75,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                   className="input-field-dark height-sm" 
                   value={openingGreeting}
                   onChange={(e) => setOpeningGreeting(e.target.value)}
-                  placeholder="Namaste! Thanks for calling Expert Institute..."
+                  placeholder="Namaste! Thanks for calling us..."
                 />
               </div>
             </section>
@@ -130,7 +130,7 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                   className="input-field-dark height-lg" 
                   value={outboundAgentPrompt}
                   onChange={(e) => setOutboundAgentPrompt(e.target.value)}
-                  placeholder="Type a custom outbound persona here. Leave empty to use the 'Neha' default script."
+                  placeholder="Type a custom outbound persona here. Leave empty to use the default script."
                 />
                 <p className="input-help-text">
                   Note: If empty, the system uses the multi-phase technical training inquiry script by default.

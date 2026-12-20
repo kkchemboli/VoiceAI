@@ -1,7 +1,7 @@
-# Expert Institute AI Voice Agent
+# AI Voice Agent
 
 An AI-powered outbound calling and inbound telephony platform that lets a human-like voice agent
-converse with prospects over the phone for **Expert Institute, New Delhi**. The agent answers or
+converse with prospects over the phone for the institute. The agent answers or
 dials calls in Hinglish, uses RAG-backed knowledge, books appointments via Cal.com, and delivers
 call summaries to WhatsApp and Telegram.
 
@@ -172,9 +172,9 @@ docker compose -f docker-compose.redis.yml up -d
 The backend image (`Dockerfile.backend`) exposes multiple runtime targets:
 
 ```bash
-docker build -f Dockerfile.backend --target api -t expert-inst-api .
-docker build -f Dockerfile.backend --target voice-agent -t expert-inst-voice-agent .
-docker build -f Dockerfile.backend --target celery-worker -t expert-inst-celery-worker .
+docker build -f Dockerfile.backend --target api -t ai-voice-agent-api .
+docker build -f Dockerfile.backend --target voice-agent -t ai-voice-agent .
+docker build -f Dockerfile.backend --target celery-worker -t ai-voice-agent-celery .
 ```
 
 ## Outbound Campaign Flow

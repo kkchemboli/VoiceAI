@@ -242,7 +242,7 @@ def _page(next_url: str, error: str = "") -> str:
     alert = f'<p class="err">{html.escape(error)}</p>' if error else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sign in · Expert Institute Agent</title>
+<title>Sign in · AI Voice Agent</title>
 <style>
   body {{ margin:0; min-height:100vh; display:grid; place-items:center; background:#f4f5f7;
          font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:#1d2129; }}
@@ -257,7 +257,7 @@ def _page(next_url: str, error: str = "") -> str:
   .err {{ color:#b3261e; font-size:14px; margin:12px 0 0; }}
 </style></head>
 <body><form method="post" action="/login">
-  <h1>Sign in to Expert Institute Agent</h1>
+  <h1>Sign in to AI Voice Agent</h1>
   <input type="hidden" name="next" value="{html.escape(next_url)}">
   <label for="u">Username</label><input id="u" name="username" autocomplete="username" required autofocus>
   <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>

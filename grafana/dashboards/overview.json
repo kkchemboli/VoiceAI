@@ -218,7 +218,7 @@
   ],
   "schemaVersion": 41,
   "tags": [
-    "expert-institute",
+    "voice-agent",
     "services"
   ],
   "templating": {
@@ -228,7 +228,7 @@
     "from": "now-6h",
     "to": "now"
   },
-  "title": "Expert Institute Service Overview",
-  "uid": "expert-institute-overview",
+  "title": "Voice Agent Service Overview",
+  "uid": "voice-agent-overview",
   "version": 1
 }

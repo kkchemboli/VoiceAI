@@ -1,5 +1,5 @@
 """
-RAG Engine for Expert Institute Voice Agent
+RAG Engine for the voice agent
 ============================================
 Retrieval Augmented Generation over the Supabase ``knowledge_base`` table using:
   - OpenAI text-embedding-3-small  (embeddings)

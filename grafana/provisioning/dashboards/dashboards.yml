@@ -1,9 +1,9 @@
 apiVersion: 1
 
 providers:
-  - name: Expert Institute
+  - name: Voice Agent
     orgId: 1
-    folder: Expert Institute
+    folder: Voice Agent
     type: file
     disableDeletion: true
     updateIntervalSeconds: 30
