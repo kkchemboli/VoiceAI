@@ -35,23 +35,27 @@ class CallStatus(StrEnum):
 
 
 class FailureCode(StrEnum):
-    """outbound_calls.failure_code values (see RETRYABLE_FAILURE_CODES)."""
+    """outbound_calls.failure_code values written by the voice agent's autocut
+    (max duration / inactivity). Note "no_answer" above is a *status* written
+    by the dial task for SIP outcomes, not a failure_code; the two columns
+    share some strings by coincidence of vocabulary, not by design."""
 
-    DIAL_ERROR = "dial_error"  # the SIP invite could not be placed
-    NO_ANSWER = "no_answer"  # rung for 30s with nobody picking up
-    AGENT_JOIN_FAILED = "agent_join_failed"  # invite existed, no agent joined
-    REAPED_DIALING = "reaped_dialing"  # worker died before anything reported
-    REAPED_CALLING = "reaped_calling"  # worker died mid-call, no log written
-    MAX_DURATION = "max_duration"  # cut off at MAX_CALL_SECONDS
+    MAX_DURATION = "max_duration"  # cut off at the outbound max call seconds
     INACTIVITY = "inactivity"  # cut off after the caller went quiet
 
 
-# Failures that mean "try this number again later". All of them happen before or
-# during a call that the callee either never joined or was cut out of, never a
-# conversation that reached a natural end.
-RETRYABLE_FAILURE_CODES = frozenset(FailureCode)
-
+# Statuses a call cannot come back from. Includes the terminal SIP dial
+# outcomes (busy/no_answer/declined/invalid_number), which the dial task
+# writes as final rows with ended_at set.
 TERMINAL_STATUSES = frozenset(
-    {CallStatus.SUCCESS, CallStatus.FAILED, CallStatus.CANCELLED}
+    {
+        CallStatus.SUCCESS,
+        CallStatus.FAILED,
+        CallStatus.CANCELLED,
+        CallStatus.BUSY,
+        CallStatus.NO_ANSWER,
+        CallStatus.DECLINED,
+        CallStatus.INVALID_NUMBER,
+    }
 )
 
