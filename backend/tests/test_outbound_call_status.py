@@ -198,12 +198,13 @@ def test_agent_hangs_up_at_max_call_duration(monkeypatch):
     clock = iter([0, 1000])
     monkeypatch.setattr(autocut, "time", mock.Mock(monotonic=lambda: next(clock)))
     monkeypatch.setattr(autocut, "asyncio", mock.Mock(sleep=mock.AsyncMock()))
-    hang_up = mock.AsyncMock(side_effect=lambda ctx, s, flag, reason: flag.__setitem__(0, True))
+    hang_up = mock.AsyncMock(side_effect=lambda ctx, s, flag, reason, **kwargs: flag.__setitem__(0, True))
     monkeypatch.setattr(autocut, "hang_up_call", hang_up)
     ctx = mock.Mock()
     ctx.room.isconnected.side_effect = [True, False]
     asyncio.run(autocut.autocut_monitor(ctx, None, [0], [False], [False], [False], max_call_seconds=600))
-    assert hang_up.call_args.args[3] == "maximum call duration reached"
+    assert hang_up.call_args.args[3].startswith("max call duration")
+    assert hang_up.call_args.kwargs["failure_code"] == "max_duration"
 
 
 def test_network_error_while_waiting_for_agent_is_retryable(lk_env, instant_wait):

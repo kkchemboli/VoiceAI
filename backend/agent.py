@@ -45,8 +45,9 @@ from core.observability import (
 # Core, Prompts, Services, Tools, Utils Imports
 from core.patches import apply_audio_patches
 from core.agent import InstituteVoiceAgent
-from core.autocut import is_closing_assistant_message, hang_up_call, autocut_monitor
-from prompts import DEFAULT_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
+from core.autocut import hang_up_call, autocut_monitor
+from core.livekit_rooms import delete_room
+from prompts import DEFAULT_GREETING, DEFAULT_OUTBOUND_GREETING, DEFAULT_SYSTEM_PROMPT, OUTBOUND_SYSTEM_PROMPT, format_outbound_prompt
 from services import (
     fetch_agent_config_from_supabase,
     save_call_log_to_supabase,
@@ -74,22 +75,6 @@ if otel_tracer_provider is not None:
 init_sentry("voice-agent")
 
 OPENAI_LLM_MODEL = settings.openai_llm_model
-
-
-def is_legacy_prompt(prompt_text: Optional[str]) -> bool:
-    """Detect if a prompt string is a stale dump of the old ~900-line legacy system prompt."""
-    if not prompt_text or not prompt_text.strip():
-        return False
-    lower = prompt_text.lower()
-    legacy_signatures = [
-        "updated 2026",
-        "step 1 – overview",
-        "step 2 – outcome",
-        "phase 1: greeting (updated 2026)",
-        "avoid bookish hindi",
-        "प्रशिक्षण",
-    ]
-    return any(sig in lower for sig in legacy_signatures)
 
 
 def prewarm(proc: JobProcess):
@@ -209,57 +194,32 @@ async def entrypoint(ctx: JobContext):
 
     agent_config = await fetch_agent_config_from_supabase()
 
-    recipient_name = "Student"
-    target_course = "our technical programs"
+    recipient_name = str(job_meta.get("recipientName") or "").strip()
+    target_course = str(job_meta.get("targetCourse") or "").strip() or "our technical programs"
+    if "course" not in target_course.lower() and "program" not in target_course.lower():
+        target_course = f"our {target_course} course"
 
-    if job_meta:
-        try:
-            recipient_name = job_meta.get("recipientName", recipient_name)
-            target_course = job_meta.get("targetCourse", target_course)
-
-            generic_vals = ["our technical programs", "our training programs", "technical programs", "training programs", "none", "unknown"]
-            if not target_course or target_course.lower().strip() in generic_vals:
-                target_course = "our mobile repairing course"
-            else:
-                if "course" not in target_course.lower() and "program" not in target_course.lower():
-                    target_course = f"our {target_course} course"
-                else:
-                    target_course = f"our {target_course}"
-
-            logger.info(f"Metadata detected: Calling {recipient_name} for {target_course}")
-        except Exception as e:
-            logger.warning(f"Metadata provided but failed to parse: {e}")
-
-    is_generic_name = recipient_name.lower().strip() in ["student", "unknown", "none", "prospect", ""]
-    room_name = ctx.room.name.lower()
-    is_outbound = "outbound" in room_name
+    # Direction comes from dispatch metadata (set by the outbound dialer), not
+    # from parsing the room name. Inbound jobs carry no direction.
+    is_outbound = job_meta.get("direction") == "outbound"
 
     if is_outbound:
         logger.info("OUTBOUND call detected. Using refined outbound persona.")
         db_outbound_prompt = agent_config.get("outbound_system_prompt")
-        if is_legacy_prompt(db_outbound_prompt):
-            logger.info("Stale legacy outbound prompt detected in Supabase; using modular OUTBOUND_SYSTEM_PROMPT.")
-            base_prompt = OUTBOUND_SYSTEM_PROMPT
-        else:
-            base_prompt = db_outbound_prompt if (db_outbound_prompt and db_outbound_prompt.strip()) else OUTBOUND_SYSTEM_PROMPT
-        system_prompt = format_outbound_prompt(base_prompt, recipient_name, target_course, is_generic_name)
+        base_prompt = db_outbound_prompt if (db_outbound_prompt and db_outbound_prompt.strip()) else OUTBOUND_SYSTEM_PROMPT
+        system_prompt = format_outbound_prompt(base_prompt, recipient_name, target_course)
 
         db_outbound_greeting = agent_config.get("outbound_opening_greeting")
         if db_outbound_greeting and db_outbound_greeting.strip():
             greeting_text = db_outbound_greeting.replace("[Name]", recipient_name).replace("[Course]", target_course)
+        elif recipient_name:
+            greeting_text = DEFAULT_OUTBOUND_GREETING.replace("[Name]", recipient_name)
         else:
-            if is_generic_name:
-                greeting_text = f"Hello! I'm calling because we received an inquiry regarding {target_course}. Is this a good time to speak?"
-            else:
-                greeting_text = f"Hi, am I speaking with {recipient_name}?"
+            greeting_text = "Hello! Is this a good time to speak?"
     else:
         logger.info("INBOUND call detected. Using standard configuration.")
         db_system_prompt = agent_config.get("system_prompt")
-        if is_legacy_prompt(db_system_prompt):
-            logger.info("Stale legacy inbound prompt detected in Supabase; using modular DEFAULT_SYSTEM_PROMPT.")
-            system_prompt = DEFAULT_SYSTEM_PROMPT
-        else:
-            system_prompt = db_system_prompt if (db_system_prompt and db_system_prompt.strip()) else DEFAULT_SYSTEM_PROMPT
+        system_prompt = db_system_prompt if (db_system_prompt and db_system_prompt.strip()) else DEFAULT_SYSTEM_PROMPT
         greeting_text = agent_config.get("opening_greeting", DEFAULT_GREETING)
 
 
@@ -321,14 +281,10 @@ async def entrypoint(ctx: JobContext):
         max_chunk_length=150,
     )
 
-    user_phone = "Unknown"
-    room_name = ctx.room.name
-    if room_name.startswith("+"):
-        user_phone = room_name.split("_")[0].replace("+", "")
-    elif "_" in room_name:
-        user_phone = room_name.split("_")[0]
-
-    fnc_ctx = TransferFunctions(ctx, user_phone)
+    # Outbound jobs carry the dialled number in dispatch metadata; inbound
+    # jobs have no metadata phone (the SIP participant identity is used later
+    # for the summary instead).
+    user_phone = str(job_meta.get("phoneNumber") or "Unknown")
 
     AUTOCUT_TIMEOUT = 60
     last_user_speech_time = [time.monotonic()]
@@ -341,10 +297,13 @@ async def entrypoint(ctx: JobContext):
         last_user_speech_time[0] = time.monotonic()
         logger.info(f"AUTOCUT: timer reset due to {reason}.")
 
-    async def close_after_assistant_closing():
-        await asyncio.sleep(0.5)
+    async def request_end_call():
+        # Invoked by the LLM's end_call tool after its goodbye. `session` is
+        # assigned further below; the closure resolves it at call time.
         if ctx.room.isconnected():
-            await hang_up_call(ctx, session, autocut_triggered, "assistant closing detected")
+            await hang_up_call(ctx, session, autocut_triggered, "assistant ended the call")
+
+    fnc_ctx = TransferFunctions(ctx, user_phone, on_end_call=request_end_call)
 
     agent = InstituteVoiceAgent(
         instructions=initial_ctx.messages()[0].text_content,
@@ -357,7 +316,7 @@ async def entrypoint(ctx: JobContext):
     )
 
     calendar_tools = create_calendar_tools(
-        cal, tz_info, _slots_map, _slots_normalized, booking_info, agent_state=agent.state
+        cal, tz_info, _slots_map, _slots_normalized, booking_info
     )
 
     session = AgentSession(
@@ -382,10 +341,6 @@ async def entrypoint(ctx: JobContext):
             logger.info(f"Agent (LLM) says: {transcript}")
             agent_is_speaking[0] = False
             reset_autocut_timer("assistant response finished")
-
-            if is_closing_assistant_message(transcript):
-                logger.info("AUTOCUT: Exact assistant closing phrase detected.")
-                asyncio.create_task(close_after_assistant_closing())
 
     @session.on("agent_state_changed")
     def on_agent_state_changed(event: AgentStateChangedEvent):

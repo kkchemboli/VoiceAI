@@ -10,10 +10,18 @@ logger = logging.getLogger("call-transfer")
 
 
 class TransferFunctions(llm.ToolContext):
-    def __init__(self, ctx: agents.JobContext, phone_number: str = None):
+    def __init__(self, ctx: agents.JobContext, phone_number: str = None, on_end_call=None):
         super().__init__(tools=[])
         self.ctx = ctx
         self.phone_number = phone_number
+        self._on_end_call = on_end_call
+
+    @llm.function_tool(description="End the call. Call this ONLY after you have said your short goodbye and the conversation is naturally complete, or when the user has said goodbye / indicated they are done. Never call it mid-booking or while a question is unanswered.")
+    async def end_call(self):
+        logger.info("AI requested end_call after goodbye")
+        if self._on_end_call is not None:
+            await self._on_end_call()
+        return "Call ending."
 
     @llm.function_tool(description="Transfer the call to a human manager or support agent. Call this when the user requests a 'manager', 'senior', 'higher-up', or shows frustration that you cannot resolve. DO NOT call this for language choices.")
     async def transfer_call(self, destination: Annotated[Optional[str], "The phone number or SIP URI to transfer to."] = None):
@@ -22,8 +30,7 @@ class TransferFunctions(llm.ToolContext):
         """
         logger.info(f"AI requested transfer to: {destination}")
 
-        placeholders = ["human", "support", "manager", "human_support_agent", "DEFAULT_TRANSFER_NUMBER"]
-        if destination is None or str(destination).lower() in [p.lower() for p in placeholders]:
+        if destination is None or not str(destination).strip():
             destination = os.getenv("DEFAULT_TRANSFER_NUMBER")
             if not destination:
                 mark_current_span_error(
