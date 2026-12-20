@@ -6,13 +6,17 @@ logger = logging.getLogger("voice-agent")
 
 # Injected when retrieval finds nothing for this turn. The standing instruction
 # lives in the core prompt's KNOWLEDGE GROUNDING rule; this notice only tells
-# the model that this particular turn has no KB backing, so it must not invent
-# fees, addresses, timings, or other facts and should offer the support team.
+# the model that this particular turn has no KB backing. It is deliberately
+# conditional: most turns (booking choices, confirmations, digit dictation)
+# legitimately have no KB match and must NOT be derailed into a transfer offer.
 NO_KNOWLEDGE_NOTICE = (
-    "[NO KNOWLEDGE FOUND FOR THIS TURN] You do not have verified details for "
-    "this question in front of you. Do not invent facts. Politely say you "
-    "don't have those exact details right now, and offer to connect the "
-    "caller with the support team who can provide full information."
+    "[NO KNOWLEDGE FOUND FOR THIS TURN] No verified knowledge-base info "
+    "matches this turn. ONLY IF the user is asking for a factual detail "
+    "(fees, address, timings, course facts): say you don't have those exact "
+    "details right now, offer to connect the support team, and do not "
+    "invent facts. If the user is booking, confirming, choosing a slot, or "
+    "dictating a name/phone number, continue normally -- this notice does "
+    "not apply to booking turns."
 )
 
 
@@ -20,7 +24,6 @@ async def handle_user_turn_completed(
     turn_ctx: llm.ChatContext,
     new_message: llm.ChatMessage,
     rag_engine: any,
-    agent: any = None,
 ) -> None:
     """Inject RAG context for the latest user turn, before the LLM responds.
 
@@ -28,6 +31,11 @@ async def handle_user_turn_completed(
     confirmation are the prompt's job (see prompts/core_prompt.py and
     prompts/booking_prompt.py). This hook only grounds the turn in the
     knowledge base, or flags that there is nothing to ground it in.
+
+    Retrieval failures must never propagate: the framework drops the user's
+    turn entirely if this hook raises, so an embedding outage would turn
+    into dead air on every turn. Log and continue ungrounded instead; the
+    prompt's grounding rule still governs what the model may claim.
     """
     user_text = ""
     content = getattr(new_message, "content", "")
@@ -39,7 +47,16 @@ async def handle_user_turn_completed(
     if not user_text or not rag_engine:
         return
 
-    result = await rag_engine.retrieve(user_text)
+    # Very short turns ("haan", "nahi", "yes") are conversation, not knowledge
+    # queries: skip the embedding call and the miss notice entirely.
+    if len(user_text.split()) <= 2:
+        return
+
+    try:
+        result = await rag_engine.retrieve(user_text)
+    except Exception as e:
+        logger.warning("RAG retrieve failed; answering ungrounded this turn (%s: %s)", type(e).__name__, e)
+        return
 
     if result.found:
         turn_ctx.items.insert(

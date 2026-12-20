@@ -58,4 +58,7 @@ async def delete_room(room_name: str) -> bool:
         logger.warning(f"Could not delete LiveKit room {room_name}: {e}")
         return False
     finally:
-        await lkapi.aclose()
+        try:
+            await lkapi.aclose()
+        except Exception:
+            pass
