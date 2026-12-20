@@ -20,10 +20,15 @@ PAYLOAD = {
 
 @pytest.fixture
 def ziper(monkeypatch):
-    monkeypatch.setenv("DEFAULT_TRANSFER_NUMBER", "+919999999999")
+    # Settings is a frozen dataclass populated from env at import time, so
+    # monkeypatch.setenv alone no longer reaches the alert relay; patch the
+    # loaded setting (and restore it) instead.
+    original = main.settings.default_transfer_number
+    object.__setattr__(main.settings, "default_transfer_number", "+919999999999")
     send = mock.AsyncMock(return_value=True)
     monkeypatch.setattr(main, "send_ziper_whatsapp", send)
-    return send
+    yield send
+    object.__setattr__(main.settings, "default_transfer_number", original)
 
 
 def test_alerts_go_to_the_admin_number_in_one_message(ziper):
