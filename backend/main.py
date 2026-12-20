@@ -14,10 +14,10 @@ from services.celery_worker import app as celery_app
 from services.dispatch_signal import request_dispatch
 from services.whatsapp_service import send_ziper_whatsapp
 from services.supabase_client import execute_query, get_supabase_client
-from services.runtime_config import get_sheet_url, set_sheet_url
-from services.bulk_dialer import fetch_sheet_data
+from services.runtime_config import clear_sheet_url, get_sheet_url, set_sheet_url
+from services.bulk_dialer import probe_sheet_url
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
-from utils.normalizers import normalize_phone_e164
+from utils.normalizers import is_valid_indian_mobile, normalize_phone_e164
 from core.config import settings
 from core.outbound_lifecycle import CallStatus
 from core.observability import (
@@ -238,15 +238,24 @@ async def relay_alerts(payload: dict = Body(...)):
     return {"sent": len(lines)}
 
 
+def _validated_phone(raw: str) -> str | None:
+    """Normalize + validate a manually entered number, or None if invalid."""
+    cleaned = normalize_phone_e164(raw)
+    return cleaned if is_valid_indian_mobile(cleaned) else None
+
+
 @app.post("/api/outbound/call")
 async def trigger_outbound_call(request: CallRequest):
     """Persist a single outbound call for the dispatcher to dial."""
     if not supabase:
         raise HTTPException(status_code=503, detail="Supabase is required for queued outbound calls")
+    phone_number = _validated_phone(request.phone_number)
+    if phone_number is None:
+        raise HTTPException(status_code=422, detail=f"Invalid phone number: {request.phone_number!r}. Enter a 10-digit Indian mobile number.")
     try:
         response = await execute_query(
             supabase.table("outbound_calls").insert({
-                "phone_number": normalize_phone_e164(request.phone_number),
+                "phone_number": phone_number,
                 "status": CallStatus.PENDING,
             })
         )
@@ -261,23 +270,47 @@ async def trigger_outbound_call(request: CallRequest):
 
 @app.post("/api/outbound/batch")
 async def trigger_batch_calls(request: BatchCallRequest):
-    """Persist multiple outbound calls for the dispatcher to dial."""
+    """Persist multiple outbound calls for the dispatcher to dial.
+
+    Every number is validated (and duplicates within the payload dropped)
+    before anything is inserted, so a bad entry rejects the whole batch
+    with a 422 instead of stranding earlier rows. If an insert still fails
+    mid-batch, already-inserted rows are dispatched before the error.
+    """
     if not supabase:
         raise HTTPException(status_code=503, detail="Supabase is required for queued outbound calls")
+    cleaned_numbers: list[str] = []
+    seen: set[str] = set()
+    invalid: list[str] = []
+    for raw in request.phone_numbers:
+        cleaned = _validated_phone(raw)
+        if cleaned is None:
+            invalid.append(str(raw))
+        elif cleaned not in seen:
+            seen.add(cleaned)
+            cleaned_numbers.append(cleaned)
+    if invalid:
+        shown = ", ".join(repr(x) for x in invalid[:5])
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid phone number(s): {shown}. Each entry must be a 10-digit Indian mobile number; nothing was queued.",
+        )
+    call_ids = []
     try:
-        call_ids = []
-        for phone in request.phone_numbers:
+        for phone_number in cleaned_numbers:
             response = await execute_query(
                 supabase.table("outbound_calls").insert({
-                    "phone_number": normalize_phone_e164(phone),
+                    "phone_number": phone_number,
                     "status": CallStatus.PENDING,
                 })
             )
             call_ids.append(response.data[0]["id"])
-        request_dispatch()
-        return {"success": True, "call_ids": call_ids, "count": len(call_ids)}
     except Exception as e:
+        if call_ids:
+            request_dispatch()
         raise HTTPException(status_code=500, detail=str(e))
+    request_dispatch()
+    return {"success": True, "call_ids": call_ids, "count": len(call_ids)}
 
 
 @app.get("/api/outbound/queue")
@@ -341,14 +374,30 @@ async def update_sheet_url(update: SheetUrlUpdate):
             detail="Only Google Sheets URLs are allowed (https://docs.google.com/spreadsheets/...).",
         )
 
-    if not await fetch_sheet_data(url):
-        raise HTTPException(
-            status_code=400,
-            detail="Could not fetch CSV from that Sheet URL. Check the link and that the sheet is shared as 'Anyone with the link can view' (or published to the web).",
-        )
+    ok, message = await probe_sheet_url(url)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
 
-    await set_sheet_url(url)
+    try:
+        await set_sheet_url(url)
+    except Exception as e:
+        logger.error(f"Could not persist sheet URL: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Sheet URL validated but could not be saved (runtime config store unavailable). Nothing was changed; try again once it is back.",
+        )
     return {"status": "success", "message": "Google Sheet URL updated and saved."}
+
+
+@app.delete("/api/config/sheet-url")
+async def delete_sheet_url():
+    """Clear the runtime-saved sheet URL so the deployment env value applies."""
+    try:
+        await clear_sheet_url()
+    except Exception as e:
+        logger.error(f"Could not clear sheet URL: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=503, detail="Runtime config store unavailable; sheet URL was not cleared.")
+    return {"status": "success", "message": "Saved Google Sheet URL cleared; the environment value (if any) now applies."}
 
 
 @app.get("/api/knowledge/status")

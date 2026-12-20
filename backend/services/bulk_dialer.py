@@ -13,9 +13,6 @@ from utils.normalizers import is_valid_indian_mobile, normalize_phone_e164
 
 logger = logging.getLogger("bulk-dialer")
 
-FETCH_TIMEOUT = aiohttp.ClientTimeout(total=60)
-
-
 def sheet_export_url(url: str) -> str:
     """Convert any Google Sheets sharing/edit/view link to a CSV export URL.
 
@@ -34,6 +31,8 @@ def sheet_export_url(url: str) -> str:
         return url
 
     gid = (parse_qs(parsed.query).get("gid") or parse_qs(parsed.fragment).get("gid") or [None])[0]
+    if gid is not None and not str(gid).isdigit():
+        gid = None  # never interpolate unquoted user input into the export URL
 
     if rest[0] == "e" and len(rest) >= 2:
         # Published sheet: /spreadsheets/d/e/<pub-id>/pubhtml?... -> pub?output=csv
@@ -45,10 +44,22 @@ def sheet_export_url(url: str) -> str:
     return export
 
 
-def _find_column(headers, candidates):
-    """Find a CSV column by candidate names: exact (normalized) match first,
-    then substring fallback scanning candidates in priority order, so e.g. a
-    real 'Phone' column beats an earlier 'Serial Number' column."""
+PHONE_CANDIDATES = ["phone number", "mobile number", "phone", "mobile", "contact number", "contact", "number"]
+PHONE_EXCLUDE = ("serial", "reference", "registration", "student id", "roll")
+NAME_CANDIDATES = ["student name", "full name", "candidate name", "candidate", "name"]
+NAME_EXCLUDE = ("father", "mother", "spouse", "course", "parent", "guardian")
+
+
+def _find_column(headers, candidates, exclude=()):
+    """Find a CSV column by candidate names with specificity scoring.
+
+    Exact normalized matches win first (longest candidate first, so
+    'phone number' beats 'mobile'). Substring fallback then scans candidates
+    in the given (specific → generic) order, skipping headers containing any
+    `exclude` token -- so 'Serial Number' is never taken as the phone column
+    when no real phone column exists, and 'Father Name'/'Course Name' are
+    never taken as the candidate name while a specific name column exists.
+    """
     if not headers:
         return None
     normalized = {}
@@ -58,47 +69,86 @@ def _find_column(headers, candidates):
         key = h.strip().lstrip("\ufeff").strip().lower()
         if key and key not in normalized:
             normalized[key] = h
-    for cand in candidates:
+    for cand in sorted(candidates, key=len, reverse=True):
         if cand in normalized:
             return normalized[cand]
     for cand in candidates:
         for key, original in normalized.items():
+            if any(x in key for x in exclude):
+                continue
             if cand in key:
                 return original
     return None
 
 
-async def fetch_sheet_data(url):
+async def fetch_sheet_data(url, timeout_seconds=60):
     """
     Fetches the CSV data from the Google Sheet URL.
     Converts sharing/edit/view links to CSV export links first.
+    Returns None on any fetch failure (network, timeout, non-200, HTML
+    login wall); an empty string means the sheet genuinely fetched empty.
+    Callers that need to distinguish must check `is None`, not truthiness.
     """
     url = sheet_export_url(url)
-
-    async with aiohttp.ClientSession(timeout=FETCH_TIMEOUT) as session:
-        async with session.get(url) as resp:
-            if resp.status == 200:
-                text = await resp.text()
-                if "<!DOCTYPE html>" in text or "<html" in text.lower():
-                    logger.error(
-                        "Fetched content is HTML, not CSV. Please ensure the sheet is 'Published to the web' or use a public sharing link."
-                    )
-                    return None
-                return text
-            else:
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    text = await resp.text()
+                    if "<!DOCTYPE html>" in text or "<html" in text.lower():
+                        logger.error(
+                            "Fetched content is HTML, not CSV. Please ensure the sheet is 'Published to the web' or use a public sharing link."
+                        )
+                        return None
+                    return text
                 logger.error(f"Failed to fetch sheet: Status {resp.status}")
                 return None
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        logger.error(f"Failed to fetch sheet ({type(e).__name__}: {e})")
+        return None
+
+
+async def probe_sheet_url(url) -> tuple[bool, str]:
+    """Validate a sheet URL at save time: reachable as CSV and has a phone column.
+
+    Returns (ok, user-facing message). Uses a short timeout because this runs
+    interactively in the admin save request, unlike the Celery import.
+    """
+    text = await fetch_sheet_data(url, timeout_seconds=15)
+    if text is None:
+        return False, (
+            "Could not fetch CSV from that Sheet URL. Check the link and that "
+            "the sheet is shared as 'Anyone with the link can view' (or published to the web)."
+        )
+    header_row = next(csv.reader(io.StringIO(text)), None)
+    if not header_row or _find_column(header_row, PHONE_CANDIDATES, exclude=PHONE_EXCLUDE) is None:
+        return False, (
+            "That sheet has no phone/mobile column in its header row. "
+            "Add one (e.g. 'Phone' or 'Mobile Number') and try again."
+        )
+    return True, ""
 
 
 async def existing_phone_numbers(supabase, phones):
-    """Phone numbers that already have an outbound_calls row."""
+    """Phone numbers that already have an outbound_calls row.
+
+    Queries both the canonical `91...` form and the legacy `+91...` form
+    (rows written before manual inserts were normalized), and normalizes
+    every returned value, so dedupe matches across storage formats.
+    """
     found = set()
     unique = sorted(set(phones))
     for start in range(0, len(unique), 100):  # keep the IN list well inside URL limits
+        chunk = unique[start:start + 100]
+        variants = chunk + [f"+{p}" for p in chunk]
         response = await execute_query(
-            supabase.table("outbound_calls").select("phone_number").in_("phone_number", unique[start:start + 100])
+            supabase.table("outbound_calls").select("phone_number").in_("phone_number", variants)
         )
-        found.update(row["phone_number"] for row in response.data or [])
+        for row in response.data or []:
+            stored = row.get("phone_number")
+            if stored:
+                found.add(normalize_phone_e164(stored) or stored)
     return found
 
 
@@ -128,11 +178,8 @@ async def run_bulk_dialer():
         logger.error("Fetched CSV has no header row; nothing to import.")
         return []
 
-    name_col = _find_column(headers, ["name", "student name", "full name", "candidate"])
-    phone_col = _find_column(
-        headers,
-        ["phone", "mobile", "phone number", "mobile number", "contact number", "contact", "number"],
-    )
+    name_col = _find_column(headers, NAME_CANDIDATES, exclude=NAME_EXCLUDE)
+    phone_col = _find_column(headers, PHONE_CANDIDATES, exclude=PHONE_EXCLUDE)
     course_col = _find_column(headers, ["course", "interest", "program", "programme"])
 
     if not phone_col:

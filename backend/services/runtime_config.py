@@ -55,21 +55,41 @@ def _get_sync() -> str:
 
 
 def _set_sync(url: str) -> None:
-    try:
-        _redis.set(SHEET_URL_KEY, url)
-    except Exception as e:
-        _warn_once(f"could not persist sheet URL ({type(e).__name__}: {e})")
+    # Write failures propagate: callers must not report a save that did not
+    # persist (the previous warn-only behaviour told the admin "saved" while
+    # the importer kept using the old URL).
+    _redis.set(SHEET_URL_KEY, url)
+
+
+def _clear_sync() -> None:
+    _redis.delete(SHEET_URL_KEY)
 
 
 async def get_sheet_url() -> str:
     """Return the Google Sheet URL: runtime-saved Redis value first, then env."""
     stored = await asyncio.to_thread(_get_sync)
     if stored:
+        logger.debug("sheet URL source: runtime config (redis)")
         return stored
+    logger.debug("sheet URL source: environment fallback")
     return settings.google_sheet_url or ""
 
 
 async def set_sheet_url(url: str) -> None:
-    """Persist the Google Sheet URL in Redis (shared by every process)."""
+    """Persist the Google Sheet URL in Redis (shared by every process).
+
+    Raises on Redis failure so the API can report the save as failed instead
+    of claiming success for a URL the importer will never see.
+    """
     await asyncio.to_thread(_set_sync, url)
     logger.info("Google Sheet URL updated in runtime config")
+
+
+async def clear_sheet_url() -> None:
+    """Remove the runtime-saved URL, falling back to the env value (if any).
+
+    This is the explicit escape hatch from a stale admin-saved URL pinning
+    precedence over a corrected deployment env value.
+    """
+    await asyncio.to_thread(_clear_sync)
+    logger.info("Runtime Google Sheet URL cleared; env fallback applies")
