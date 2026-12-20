@@ -10,6 +10,7 @@ from google.protobuf.duration_pb2 import Duration
 from livekit import api
 
 from core.config import settings
+from utils.normalizers import _normalize_phone_e164
 
 from core.observability import current_traceparent, set_correlation
 
@@ -85,10 +86,10 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
     Raises NotDialedError when nothing was sent to the carrier, DialFailedError when
     the call was dialled but not answered. The agent records how the call ends.
     """
-    url = os.getenv("LIVEKIT_URL")
-    api_key = os.getenv("LIVEKIT_API_KEY")
-    api_secret = os.getenv("LIVEKIT_API_SECRET")
-    trunk_id = os.getenv("LIVEKIT_SIP_OUTBOUND_TRUNK_ID")
+    url = settings.livekit_url
+    api_key = settings.livekit_api_key
+    api_secret = settings.livekit_api_secret
+    trunk_id = settings.livekit_sip_outbound_trunk_id
 
     if not all([url, api_key, api_secret, trunk_id]):
         raise RuntimeError(
@@ -96,15 +97,12 @@ async def make_outbound_call(destination_number, recipient_name="Student", targe
             "LIVEKIT_API_SECRET, and LIVEKIT_SIP_OUTBOUND_TRUNK_ID."
         )
 
-    destination_number = destination_number.strip().replace(" ", "").replace("-", "")
-    
-    if len(destination_number) == 10 and destination_number.isdigit():
-        logger.info("Smart formatting applied for 10-digit destination")
-        destination_number = '+91' + destination_number
-    elif not destination_number.startswith('+'):
-        destination_number = '+' + destination_number
+    _clean_destination = _normalize_phone_e164(destination_number)
+    if not _clean_destination:
+        raise NotDialedError("empty destination number")
+    destination_number = "+" + _clean_destination
 
-    base_room = os.getenv("LIVEKIT_SIP_ROOM", "outbound-call")
+    base_room = settings.livekit_sip_room
     room_name = f"{base_room}-{uuid.uuid4().hex[:6]}"
 
     lkapi = api.LiveKitAPI(url, api_key, api_secret)

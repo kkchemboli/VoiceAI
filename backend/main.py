@@ -17,6 +17,7 @@ from services.supabase_client import execute_query, get_supabase_client
 from services.runtime_config import get_sheet_url, set_sheet_url
 from utils.distributed_lock import BULK_IMPORT_LOCK, is_lock_held, redis_client
 from core.config import settings
+from core.outbound_lifecycle import CallStatus
 from core.observability import (
     celery_task_headers,
     configure_logging,
@@ -48,10 +49,12 @@ async def lifespan(app: FastAPI):
     app.state.startup_complete = False
     logger.info("Initializing backend services...")
     try:
-        if hasattr(calendar_service, 'initialize'):
+        if calendar_service is None:
+            logger.error("CAL_API_KEY not configured; calendar service unavailable (readiness will report not_ready).")
+        elif hasattr(calendar_service, 'initialize'):
             await calendar_service.initialize()
-        app.state.startup_complete = True
-        logger.info("Services initialized successfully.")
+            app.state.startup_complete = True
+            logger.info("Services initialized successfully.")
     except Exception as e:
         logger.error(f"Failed to initialize services: {e}")
         
@@ -161,12 +164,12 @@ cal_api_key = settings.cal_api_key
 
 from prompts import (
     DEFAULT_GREETING,
+    DEFAULT_OUTBOUND_GREETING,
     DEFAULT_SYSTEM_PROMPT,
     OUTBOUND_SYSTEM_PROMPT,
 )
 
 DEFAULT_PROMPT = DEFAULT_SYSTEM_PROMPT
-DEFAULT_OUTBOUND_GREETING = "Hi, am I speaking with [Name]?"
 DEFAULT_OUTBOUND_PROMPT = OUTBOUND_SYSTEM_PROMPT
 
 
@@ -177,8 +180,14 @@ if cal_api_key:
     calendar_service = CalComCalendar(
         api_key=cal_api_key, timezone=timezone, event_id=cal_event_id
     )
-else:
+elif settings.allow_fake_calendar:
+    logger.warning("CAL_API_KEY not configured; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
     calendar_service = FakeCalendar(timezone=timezone)
+else:
+    # Deferred failure: the API still boots (health/readiness report the
+    # problem) instead of dying at import for every endpoint.
+    logger.error("CAL_API_KEY is not configured; calendar endpoints will be unavailable and readiness will report not_ready.")
+    calendar_service = None
 
 
 # Models and Schemas
@@ -225,7 +234,7 @@ async def relay_alerts(payload: dict = Body(...)):
     if not lines:
         return {"sent": 0}
     message = "\n\n".join(lines)[:ALERT_MESSAGE_MAX_CHARS]
-    if not await send_ziper_whatsapp(os.getenv("DEFAULT_TRANSFER_NUMBER"), message):
+    if not await send_ziper_whatsapp(settings.default_transfer_number, message):
         raise HTTPException(status_code=502, detail="WhatsApp alert not delivered")
     return {"sent": len(lines)}
 
@@ -239,7 +248,7 @@ async def trigger_outbound_call(request: CallRequest):
         response = await execute_query(
             supabase.table("outbound_calls").insert({
                 "phone_number": request.phone_number,
-                "status": "pending",
+                "status": CallStatus.PENDING,
             })
         )
         call_record_id = response.data[0]["id"]
@@ -262,7 +271,7 @@ async def trigger_batch_calls(request: BatchCallRequest):
             response = await execute_query(
                 supabase.table("outbound_calls").insert({
                     "phone_number": phone,
-                    "status": "pending",
+                    "status": CallStatus.PENDING,
                 })
             )
             call_ids.append(response.data[0]["id"])
@@ -464,32 +473,7 @@ async def update_config(config: ConfigUpdate):
 async def get_logs(page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500)):
     """Fetch call logs with pagination"""
     if not supabase:
-        # RETURN MOCK DATA FOR TESTING
-        mock = [
-            {
-                "id": "mock-1",
-                "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                "time": "10:30 AM",
-                "phone": "+919876543210",
-                "customer": "Rahul Sharma",
-                "summary": "Interested in MacBook repairing course. Asked about placement support.",
-                "duration": "4m 12s",
-                "status": "completed",
-                "transcript": "User: Hi, I want to know about MacBook repairing. Agent: Sure, we offer basic to advanced chip-level training..."
-            },
-            {
-                "id": "mock-2",
-                "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                "time": "02:15 PM",
-                "phone": "+918800554433",
-                "customer": "Priya Singh",
-                "summary": "Booked a demo class for Mobile Repairing. Confirmed for tomorrow.",
-                "duration": "6m 45s",
-                "status": "completed",
-                "transcript": "User: aapke yahan mobile repairing course hai? Agent: Haan bilkul, basic to advanced training milti hai..."
-            }
-        ]
-        return {"data": mock, "total": len(mock)}
+        return {"data": [], "total": 0}
 
     try:
         start = (page - 1) * page_size
@@ -537,20 +521,8 @@ async def get_appointments(year: int = None, month: int = None):
     start_time = target_date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     end_time = (start_time + datetime.timedelta(days=32)).replace(day=1)
 
-    if not cal_api_key:
-        # RETURN MOCK APPOINTMENTS IF CAL.COM IS NOT CONFIGURED
-        return [
-            {
-                "start": (datetime.datetime.now() + datetime.timedelta(days=1)).replace(hour=11, minute=0).isoformat() + "Z",
-                "attendee": {"name": "Test User 1", "phone": "+919999888877"},
-                "seats_booked": 1
-            },
-            {
-                "start": (datetime.datetime.now() + datetime.timedelta(days=2)).replace(hour=14, minute=30).isoformat() + "Z",
-                "attendee": {"name": "Test User 2", "phone": "+917766554433"},
-                "seats_booked": 1
-            }
-        ]
+    if calendar_service is None:
+        return []
 
     try:
         bookings = await calendar_service.list_bookings(

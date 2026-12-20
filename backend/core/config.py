@@ -23,6 +23,12 @@ def _int_or(value: Optional[str], fallback: int) -> int:
     return fallback if parsed is None else parsed
 
 
+def _bool_or(value: Optional[str], fallback: bool) -> bool:
+    if value is None:
+        return fallback
+    return value.strip().lower() in {"1", "true", "yes"}
+
+
 def _float_or(value: Optional[str], fallback: float) -> float:
     if not value:
         return fallback
@@ -51,8 +57,28 @@ class Settings:
     google_sheet_url: Optional[str]
     default_transfer_number: Optional[str]
     sarvam_api_key: Optional[str]
+    sarvam_stt_model: str
+    sarvam_tts_model: str
+    sarvam_tts_speaker: str
+    sarvam_tts_pace: float
+    llm_temperature: float
+    tts_temperature: float
     groq_api_key: Optional[str]
-    groq_llm_model: Optional[str]
+    groq_llm_model: str
+    # Allowed outbound calling window, in settings.timezone.
+    calling_window_start_hour: int
+    calling_window_end_hour: int
+    # FakeCalendar is never substituted silently: without CAL_API_KEY the
+    # process fails to start unless this is explicitly enabled.
+    allow_fake_calendar: bool
+    cal_attendee_email_domain: str
+    zipper_access_token: Optional[str]
+    zipper_instance_id: Optional[str]
+    wabridge_auth_key: Optional[str]
+    wabridge_app_key: Optional[str]
+    wabridge_device_id: Optional[str]
+    wabridge_template_id: Optional[str]
+    wabridge_media_type: str
     # LiveKit worker capacity. livekit-agents 1.5.x has no hard concurrency cap:
     # num_idle_processes is the size of the warm job-process pool, and load
     # beyond that is shed by CPU-based admission control at load_threshold.
@@ -71,6 +97,13 @@ class Settings:
             "CORS_ALLOWED_ORIGINS",
             "http://localhost:5173,http://localhost:3000",
         )
+        window_start = _int_or(os.getenv("CALLING_WINDOW_START_HOUR"), 8)
+        window_end = _int_or(os.getenv("CALLING_WINDOW_END_HOUR"), 20)
+        if not (0 <= window_start < window_end <= 24):
+            raise ValueError(
+                f"Invalid calling window {window_start}-{window_end}: "
+                "need CALLING_WINDOW_START_HOUR < CALLING_WINDOW_END_HOUR within 0..24"
+            )
         return cls(
             timezone=os.getenv("TZ", "Asia/Kolkata"),
             cors_allowed_origins=tuple(origin.strip() for origin in origins.split(",") if origin.strip()),
@@ -89,8 +122,25 @@ class Settings:
             google_sheet_url=os.getenv("GOOGLE_SHEET_URL"),
             default_transfer_number=os.getenv("DEFAULT_TRANSFER_NUMBER"),
             sarvam_api_key=os.getenv("SARVAM_API_KEY"),
+            sarvam_stt_model=os.getenv("SARVAM_STT_MODEL", "saaras:v3"),
+            sarvam_tts_model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v3"),
+            sarvam_tts_speaker=os.getenv("SARVAM_TTS_SPEAKER", "roopa"),
+            sarvam_tts_pace=_float_or(os.getenv("SARVAM_TTS_PACE"), 1.05),
+            llm_temperature=_float_or(os.getenv("LLM_TEMPERATURE"), 0.1),
+            tts_temperature=_float_or(os.getenv("TTS_TEMPERATURE"), 0.6),
             groq_api_key=os.getenv("GROQ_API_KEY"),
-            groq_llm_model=os.getenv("GROQ_LLM_MODEL"),
+            groq_llm_model=os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b"),
+            calling_window_start_hour=window_start,
+            calling_window_end_hour=window_end,
+            allow_fake_calendar=_bool_or(os.getenv("ALLOW_FAKE_CALENDAR"), False),
+            cal_attendee_email_domain=os.getenv("CAL_ATTENDEE_EMAIL_DOMAIN", "example.com"),
+            zipper_access_token=os.getenv("ZIPER_ACCESS_TOKEN") or os.getenv("ZIPER_API_TOKEN"),
+            zipper_instance_id=os.getenv("ZIPER_INSTANCE_ID"),
+            wabridge_auth_key=os.getenv("WABRIDGE_AUTH_KEY"),
+            wabridge_app_key=os.getenv("WABRIDGE_APP_KEY"),
+            wabridge_device_id=os.getenv("WABRIDGE_DEVICE_ID"),
+            wabridge_template_id=os.getenv("WABRIDGE_TEMPLATE_ID"),
+            wabridge_media_type=os.getenv("WABRIDGE_MEDIA_TYPE", "text"),
             voice_num_idle_processes=max(
                 0, _int_or(os.getenv("VOICE_NUM_IDLE_PROCESSES"), 4)
             ),

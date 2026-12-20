@@ -244,38 +244,37 @@ async def entrypoint(ctx: JobContext):
     initial_ctx = llm.ChatContext()
     initial_ctx.add_message(role="system", content=system_prompt)
 
-    timezone = "Asia/Kolkata"
+    timezone = settings.timezone
     try:
         from zoneinfo import ZoneInfo
         tz_info = ZoneInfo(timezone)
     except Exception as e:
         tz_info = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-    cal_event_id = os.getenv("CAL_EVENT_ID")
-    try:
-        cal_event_id = int(cal_event_id) if cal_event_id else None
-    except ValueError:
-        cal_event_id = None
-
-    if cal_api_key := os.getenv("CAL_API_KEY", None):
-        cal = CalComCalendar(api_key=cal_api_key, timezone=timezone, event_id=cal_event_id)
-    else:
+    if settings.cal_api_key:
+        cal = CalComCalendar(api_key=settings.cal_api_key, timezone=timezone, event_id=settings.cal_event_id)
+    elif settings.allow_fake_calendar:
+        logger.warning("CAL_API_KEY not set; using FakeCalendar because ALLOW_FAKE_CALENDAR is enabled.")
         cal = FakeCalendar(timezone=timezone)
+    else:
+        raise RuntimeError(
+            "CAL_API_KEY is not configured. Set it, or set ALLOW_FAKE_CALENDAR=true for local development."
+        )
     await cal.initialize()
 
     _slots_map = {}
     _slots_normalized = {}
     booking_info = {"booked": False, "name": "", "phone": "", "date": "", "time": ""}
 
-    llm_node = openai.LLM(model=OPENAI_LLM_MODEL, temperature=0.1)
-    stt_node = sarvam.STT(model="saaras:v3", language="unknown", mode="codemix")
+    llm_node = openai.LLM(model=OPENAI_LLM_MODEL, temperature=settings.llm_temperature)
+    stt_node = sarvam.STT(model=settings.sarvam_stt_model, language="unknown", mode="codemix")
     tts_node = sarvam.TTS(
         target_language_code="hi-IN",
-        model="bulbul:v3",
-        speaker="roopa",
-        pace=1.05,
+        model=settings.sarvam_tts_model,
+        speaker=settings.sarvam_tts_speaker,
+        pace=settings.sarvam_tts_pace,
         speech_sample_rate=22050,
-        temperature=0.6,
+        temperature=settings.tts_temperature,
         output_audio_bitrate="64k",
         min_buffer_size=150,
         max_chunk_length=150,
@@ -426,7 +425,7 @@ async def entrypoint(ctx: JobContext):
             room_name=ctx.room.name,
         )
 
-        admin_phone = os.getenv("DEFAULT_TRANSFER_NUMBER")
+        admin_phone = settings.default_transfer_number
         await send_ziper_whatsapp(admin_phone, admin_summary_text)
 
         if user_phone_normalized:
@@ -464,14 +463,16 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
-    required_env = [
-        "LIVEKIT_URL" if not settings.livekit_url else None,
-        "LIVEKIT_API_KEY" if not settings.livekit_api_key else None,
-        "LIVEKIT_API_SECRET" if not settings.livekit_api_secret else None,
-        "OPENAI_API_KEY" if not settings.openai_api_key else None,
+    missing_env = [
+        name
+        for name, value in {
+            "LIVEKIT_URL": settings.livekit_url,
+            "LIVEKIT_API_KEY": settings.livekit_api_key,
+            "LIVEKIT_API_SECRET": settings.livekit_api_secret,
+            "OPENAI_API_KEY": settings.openai_api_key,
+        }.items()
+        if not value
     ]
-    required_env = [name for name in required_env if name]
-    missing_env = [name for name in required_env if not os.getenv(name)]
     if missing_env:
         missing_text = ", ".join(missing_env)
         raise RuntimeError(
