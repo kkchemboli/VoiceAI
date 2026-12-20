@@ -110,6 +110,21 @@ def lkapi_mock(dispatch_error=None, dial_error=None, agent=True):
 def lk_env(monkeypatch):
     for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "LIVEKIT_SIP_OUTBOUND_TRUNK_ID"):
         monkeypatch.setenv(k, "x")
+    # vobiz_outbound reads credentials from frozen Settings populated at
+    # import time, so env patches alone never reach it (clean CI has no
+    # .env to populate them). Patch the loaded settings and restore after.
+    fields = {
+        "livekit_url": "x",
+        "livekit_api_key": "x",
+        "livekit_api_secret": "x",
+        "livekit_sip_outbound_trunk_id": "x",
+    }
+    originals = {name: getattr(vobiz_outbound.settings, name) for name in fields}
+    for name, value in fields.items():
+        object.__setattr__(vobiz_outbound.settings, name, value)
+    yield
+    for name, value in originals.items():
+        object.__setattr__(vobiz_outbound.settings, name, value)
 
 
 def test_dialer_waits_for_answer(lk_env):
