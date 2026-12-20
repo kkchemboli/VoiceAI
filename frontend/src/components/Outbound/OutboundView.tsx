@@ -62,6 +62,13 @@ export const OutboundView: React.FC = () => {
                     {outbound.isSavingUrl ? <Loader2 className="animate-spin" size={16} /> : <Save size={16} />}
                     Save
                   </button>
+                  <button
+                    className="btn-action-small"
+                    onClick={outbound.handleClearSheetUrl}
+                    disabled={outbound.isSavingUrl}
+                  >
+                    Clear saved
+                  </button>
                 </div>
               </div>
             </section>
@@ -87,10 +94,11 @@ export const OutboundView: React.FC = () => {
         )}
 
         {outbound.activeTab === 'queue' && (
-          <CallQueueStatus 
+          <CallQueueStatus
             queue={outbound.queue}
             isLoading={outbound.isLoadingQueue}
             onRefresh={outbound.refreshQueue}
+            queueError={outbound.queueError}
           />
         )}
       </div>

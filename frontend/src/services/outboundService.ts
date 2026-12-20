@@ -109,15 +109,22 @@ export const outboundService = {
    * Fetches the current call queue status.
    */
   async getQueueStatus(): Promise<QueueItem[]> {
+    // Throws on failure so callers can keep last-known data and surface an
+    // error; returning [] here made an API outage look like an empty queue.
+    const response = await fetch(`${API_BASE}/api/outbound/queue`);
+    if (!response.ok) {
+      throw new Error(`Queue API returned ${response.status}`);
+    }
+    return await response.json();
+  },
+
+  async clearSheetUrl(): Promise<boolean> {
     try {
-      const response = await fetch(`${API_BASE}/api/outbound/queue`);
-      if (!response.ok) {
-        return [];
-      }
-      return await response.json();
+      const response = await fetch(`${API_BASE}/api/config/sheet-url`, { method: 'DELETE' });
+      return response.ok;
     } catch (error) {
-      console.warn('Queue API error:', error);
-      return [];
+      console.error('Error clearing sheet URL:', error);
+      return false;
     }
   }
 };
