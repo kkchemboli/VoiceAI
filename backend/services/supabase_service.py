@@ -99,6 +99,37 @@ async def save_call_log_to_supabase(
     except Exception as e:
         logger.error(f"Error saving call log to Supabase: {e}")
 
+async def record_outbound_call_failure(call_id: str, failure_code: str, error_message: str = "") -> bool:
+    """Mark an answered outbound call failed (e.g. autocut ceiling/inactivity).
+
+    Guarded on the live statuses, same as the success writer, so whichever
+    writer lands first wins and a cutoff can never be relabelled success by
+    the shutdown callback afterwards. Returns True when this caller won.
+    """
+    if not call_id:
+        return False
+    sb = get_supabase_client()
+    if not sb:
+        return False
+
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    response = await execute_query(
+        sb.table("outbound_calls")
+        .update(
+            {
+                "status": CallStatus.FAILED,
+                "failure_code": str(failure_code),
+                "error_message": error_message or str(failure_code),
+                "ended_at": now,
+            }
+        )
+        .eq("id", call_id)
+        .in_("status", [CallStatus.CALLING, CallStatus.ANSWERED])
+        .select("id")
+    )
+    return bool(getattr(response, "data", None))
+
+
 async def record_outbound_call_result(call_id: str) -> None:
     """Mark an answered outbound call finished. Guarded so it never overwrites a dial failure."""
     sb = get_supabase_client()

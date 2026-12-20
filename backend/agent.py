@@ -51,6 +51,7 @@ from services import (
     fetch_agent_config_from_supabase,
     save_call_log_to_supabase,
     record_outbound_call_result,
+    record_outbound_call_failure,
     send_ziper_whatsapp,
     send_wabridge_whatsapp,
     generate_call_summary,
@@ -315,6 +316,24 @@ async def entrypoint(ctx: JobContext):
         if ctx.room.isconnected():
             await hang_up_call(ctx, session, autocut_triggered, "assistant ended the call")
 
+    async def on_autocut_hangup(failure_code) -> None:
+        """Record an autocut cutoff as a failed call, before session close.
+
+        hang_up_call runs this BEFORE session.aclose(), whose shutdown
+        callbacks would otherwise finalise the row as success and erase the
+        cutoff. Guarded to live statuses in the writer, so a call that
+        already ended naturally keeps its success.
+        """
+        call_id = job_meta.get("callId")
+        if not failure_code or not call_id:
+            return
+        try:
+            await record_outbound_call_failure(
+                str(call_id), str(failure_code), f"call ended by autocut: {failure_code}"
+            )
+        except Exception as e:
+            logger.error(f"Could not record autocut failure for call {call_id}: {e}")
+
     fnc_ctx = TransferFunctions(ctx, user_phone, on_end_call=request_end_call)
 
     agent = InstituteVoiceAgent(
@@ -466,6 +485,7 @@ async def entrypoint(ctx: JobContext):
             user_is_speaking,
             timeout_seconds=AUTOCUT_TIMEOUT,
             max_call_seconds=settings.outbound_max_call_seconds if is_outbound else None,
+            on_hangup=on_autocut_hangup,
         )
     except Exception as e:
         logger.error(f"Error in autocut monitor: {e}")
